@@ -140,6 +140,7 @@ async function migrateUserRoles(tenantMap) {
     for (const user of users) {
       // Map role
       user.role = newRole;
+      user.roles = [newRole];
       
       // Migrate tenantId
       if (user.organizationId) {

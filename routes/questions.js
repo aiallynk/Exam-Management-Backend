@@ -24,7 +24,7 @@ import {
   normalizeQuestionFormat,
   normalizeQuestionTypeForStorage,
 } from '../utils/questionTypes.js';
-import { trackAIUsageEvent } from '../services/aiTokenUsageService.js';
+import { associatePersistedQuestionsWithUsage, trackAIUsageEvent } from '../services/aiTokenUsageService.js';
 import { resolveAuthorizedQuestionVersionForReuse, QuestionBankProvenanceError } from '../services/questionBankProvenanceService.js';
 import { BLOOM_LEVELS, COGNITIVE_DEMAND_LEVELS } from '../utils/cognitiveDemand.js';
 import {
@@ -38,6 +38,13 @@ import { assertImageGenerationAllowed } from '../services/tenantFeatureService.j
 import QuestionUsage from '../models/QuestionUsage.js';
 import { recordQuestionEmbedding, findSemanticQuestionMatches } from '../services/questionEmbeddingService.js';
 import { logAuditEvent, AUDIT_ACTIONS } from '../utils/auditLogger.js';
+import { buildFrozenSourceReferences, buildQuestionProvenance } from '../services/questionProvenanceService.js';
+import ContextChunk from '../models/ContextChunk.js';
+import { isQuestionGrounded } from '../services/groundingValidatorService.js';
+import {
+  hasMaterialSourceQuestionEdit,
+  applySourceRevalidationResult,
+} from '../services/questionProvenanceRevalidationService.js';
 
 const router = express.Router();
 
@@ -707,7 +714,9 @@ const sanitizeCandidateCodingFields = (codingFields) => {
   };
 };
 
-const serializeCandidateQuestion = (questionDoc) => {
+// Explicit export supports a zero-DB regression check for the candidate
+// boundary. Route callers remain unchanged; this is not a public API export.
+export const serializeCandidateQuestion = (questionDoc) => {
   const serialized = typeof questionDoc?.toObject === 'function'
     ? questionDoc.toObject()
     : { ...(questionDoc || {}) };
@@ -839,10 +848,32 @@ const sanitizeQuestionProvenance = (provenance) => {
           blueprint: typeof provenance.noveltySignatures.blueprint === 'string' ? provenance.noveltySignatures.blueprint.slice(0, 128) : undefined,
         }
       : undefined;
-  if (!generationRunId && !reusedFromQuestionId && !questionBankItemId && !questionVersionId && !sourceIds?.length && !chunkIds?.length && !evidenceSnippet && !noveltySignatures) {
+  const generationMode = ['STANDARD', 'SOURCE_GROUNDED', 'MANUAL', 'QUESTION_BANK_REUSE', 'IMPORTED'].includes(String(provenance.generationMode || '').toUpperCase())
+    ? String(provenance.generationMode).toUpperCase()
+    : undefined;
+  const sourcePolicy = ['STRICT_SOURCE', 'SELECTED_CONTEXT', 'AUTO_CONTEXT', 'NONE'].includes(String(provenance.sourcePolicy || '').toUpperCase())
+    ? String(provenance.sourcePolicy).toUpperCase()
+    : undefined;
+  const groundingVerdict = ['SUPPORTED', 'PARTIALLY_SUPPORTED', 'UNSUPPORTED', 'NOT_APPLICABLE'].includes(String(provenance.groundingVerdict || '').toUpperCase())
+    ? String(provenance.groundingVerdict).toUpperCase()
+    : undefined;
+  const groundingMode = ['DIRECT', 'CONTEXT_DERIVED', 'LOW_SUPPORT'].includes(String(provenance.groundingMode || '').toUpperCase())
+    ? String(provenance.groundingMode).toUpperCase()
+    : undefined;
+  const groundingConfidence = Number.isFinite(Number(provenance.groundingConfidence))
+    ? Math.max(0, Math.min(1, Number(provenance.groundingConfidence)))
+    : undefined;
+  const groundingBand = ['HIGH', 'MEDIUM', 'LOW'].includes(String(provenance.groundingBand || '').toUpperCase())
+    ? String(provenance.groundingBand).toUpperCase()
+    : undefined;
+  if (!generationRunId && !reusedFromQuestionId && !questionBankItemId && !questionVersionId && !sourceIds?.length && !chunkIds?.length && !evidenceSnippet && !noveltySignatures && !generationMode) {
     return undefined;
   }
-  return { generationRunId, reusedFromQuestionId, questionBankItemId, questionVersionId, sourceIds, chunkIds, evidenceSnippet, noveltySignatures };
+  return {
+    generationRunId, reusedFromQuestionId, questionBankItemId, questionVersionId,
+    sourceIds, chunkIds, evidenceSnippet, noveltySignatures,
+    generationMode, sourcePolicy, groundingVerdict, groundingMode, groundingConfidence, groundingBand,
+  };
 };
 
 // Single source of truth for "does this question belong to a section, and
@@ -930,6 +961,30 @@ const createQuestionWithManagedImage = async ({
     });
     resolvedProvenance = authorized.provenance;
     bankContentOverride = authorized.content;
+  }
+  // The browser only echoes the generation preview. Rebuild every visible
+  // source title/page/section from tenant-scoped ContextChunk metadata here,
+  // so persisted provenance never trusts client- or model-supplied labels.
+  if (
+    resolvedProvenance?.generationMode === 'SOURCE_GROUNDED'
+    && Array.isArray(resolvedProvenance.chunkIds)
+    && resolvedProvenance.chunkIds.length
+  ) {
+    const sourceReferences = await buildFrozenSourceReferences({
+      tenantId,
+      chunkIds: resolvedProvenance.chunkIds,
+    });
+    resolvedProvenance = buildQuestionProvenance({
+      generationMode: 'SOURCE_GROUNDED',
+      sourcePolicy: resolvedProvenance.sourcePolicy || 'SELECTED_CONTEXT',
+      generationRunId: resolvedProvenance.generationRunId,
+      groundingVerdict: resolvedProvenance.groundingVerdict,
+      groundingMode: resolvedProvenance.groundingMode,
+      groundingConfidence: resolvedProvenance.groundingConfidence,
+      groundingBand: resolvedProvenance.groundingBand,
+      sourceReferences,
+      noveltySignatures: resolvedProvenance.noveltySignatures,
+    });
   }
 
   const inlineImage = typeof image === 'string' ? image.trim() : '';
@@ -1088,6 +1143,14 @@ const createQuestionWithManagedImage = async ({
   });
 
   await question.save();
+  await associatePersistedQuestionsWithUsage({
+    questionIds: [question._id],
+    generationRunId: question.provenance?.generationRunId,
+    usageEventIds: Array.isArray(provenance?.aiUsageEventIds) ? provenance.aiUsageEventIds : [],
+    examId,
+    questionType: question.questionType,
+    difficulty: question.difficulty,
+  });
   const usageEvents = [
     { tenantId, questionId: question._id, examId, event: 'APPROVED' },
     ...(question.provenance?.generationRunId ? [{ tenantId, questionId: question._id, examId, event: 'GENERATED', metadata: { generationRunId: question.provenance.generationRunId } }] : []),
@@ -1112,6 +1175,13 @@ const createQuestionWithManagedImage = async ({
     tenantId,
     examId,
     persist: true,
+  });
+  await associatePersistedQuestionsWithUsage({
+    questionIds: [question._id],
+    generationRunId: question.provenance?.generationRunId,
+    examId,
+    questionType: question.questionType,
+    difficulty: question.difficulty,
   });
 
   return question;
@@ -1635,6 +1705,13 @@ router.get('/:examId/questions/:questionId', requireAuth, requireTenant, enforce
       examId: req.params.examId,
       persist: true,
     });
+    await associatePersistedQuestionsWithUsage({
+      questionIds: [question._id],
+      generationRunId: question.provenance?.generationRunId,
+      examId: req.params.examId,
+      questionType: question.questionType,
+      difficulty: question.difficulty,
+    });
 
     res.json({ question: isCandidate ? serializeCandidateQuestion(question) : question });
   } catch (error) {
@@ -1752,6 +1829,7 @@ router.put(
       if (!question) {
         return res.status(404).json({ error: 'Question not found' });
       }
+      const sourceQuestionBefore = question.toObject();
 
       // Verify question belongs to exam
       const questionPaper = await QuestionPaper.findById(question.questionPaperId);
@@ -2074,6 +2152,19 @@ router.put(
         question.codingFields = undefined;
       }
 
+      // A manual edit can change the factual claim or answer even when the
+      // original source remains useful. Preserve the immutable source record,
+      // but make its current verification state explicit until an educator
+      // asks the server to re-check it against the persisted evidence.
+      if (
+        question.provenance?.generationMode === 'SOURCE_GROUNDED'
+        && Array.isArray(question.provenance?.chunkIds)
+        && question.provenance.chunkIds.length
+        && hasMaterialSourceQuestionEdit(sourceQuestionBefore, question.toObject())
+      ) {
+        question.provenance.revalidationState = 'SOURCE_REFERENCE_NEEDS_REVALIDATION';
+      }
+
       await question.save();
       // Points/section/inclusion may have changed above — keep the exam's
       // cached question count and total marks in sync.
@@ -2083,6 +2174,13 @@ router.put(
         tenantId: req.user?.tenantId,
         examId: req.params.examId,
         persist: true,
+      });
+      await associatePersistedQuestionsWithUsage({
+        questionIds: [question._id],
+        generationRunId: question.provenance?.generationRunId,
+        examId: req.params.examId,
+        questionType: question.questionType,
+        difficulty: question.difficulty,
       });
       await question.populate('questionPaperId', 'setName');
       void queueExamPackageRegenerationForContentChange({
@@ -2095,6 +2193,61 @@ router.put(
       res.json({ question });
     } catch (error) {
       next(error);
+    }
+  }
+);
+
+// Re-check a manually edited grounded question against the same persisted,
+// tenant-scoped evidence. No model-authored source title/page/id enters this
+// flow, and it never replaces the frozen original references.
+router.post(
+  '/:examId/questions/:questionId/revalidate-source',
+  requireAuth,
+  requireTenant,
+  enforceTenantBoundaries,
+  requireRole('EXAM_CREATOR'),
+  requireOwnershipOrAdmin,
+  async (req, res, next) => {
+    try {
+      const question = await Question.findById(req.params.questionId);
+      if (!question) return res.status(404).json({ error: 'Question not found' });
+      const paper = await QuestionPaper.findOne({ _id: question.questionPaperId, examId: req.params.examId });
+      if (!paper) return res.status(404).json({ error: 'Question not found for this exam' });
+      const provenance = question.provenance;
+      if (
+        provenance?.generationMode !== 'SOURCE_GROUNDED'
+        || !Array.isArray(provenance?.chunkIds)
+        || !provenance.chunkIds.length
+      ) {
+        return res.status(400).json({ error: 'This question has no source-grounded evidence to revalidate.' });
+      }
+      const evidenceChunks = await ContextChunk.find({
+        tenantId: req.user.tenantId,
+        _id: { $in: provenance.chunkIds },
+      }).select('text sourceId chunkIndex').lean();
+      if (!evidenceChunks.length) {
+        question.provenance.revalidationState = 'SOURCE_REFERENCE_NEEDS_REVALIDATION';
+        await question.save();
+        return res.status(409).json({ error: 'The original source evidence is no longer available for revalidation.' });
+      }
+      const result = await isQuestionGrounded({
+        questionText: question.questionText,
+        correctAnswer: question.correctAnswer,
+        questionType: question.questionType,
+        groundingMode: provenance.groundingMode,
+        retrievedChunks: evidenceChunks,
+        tenantId: req.user.tenantId,
+        userId: req.user._id,
+      });
+      question.provenance = applySourceRevalidationResult({
+        provenance: question.provenance.toObject ? question.provenance.toObject() : question.provenance,
+        result,
+        evidenceChunks,
+      });
+      await question.save();
+      return res.json({ question, revalidation: { verdict: result.verdict, grounded: result.grounded } });
+    } catch (error) {
+      return next(error);
     }
   }
 );
@@ -2140,6 +2293,7 @@ router.post(
   requireAuth,
   requireTenant,
   enforceTenantBoundaries,
+  requireOwnershipOrAdmin,
   [
     body('forceGenerate').optional().isBoolean().withMessage('forceGenerate must be a boolean'),
   ],
@@ -2184,6 +2338,13 @@ router.post(
         persist: true,
         forceGenerate,
         allowGeneratedImageCreation,
+      });
+      await associatePersistedQuestionsWithUsage({
+        questionIds: [question._id],
+        generationRunId: question.provenance?.generationRunId,
+        examId: req.params.examId,
+        questionType: question.questionType,
+        difficulty: question.difficulty,
       });
 
       await question.populate('questionPaperId', 'setName');

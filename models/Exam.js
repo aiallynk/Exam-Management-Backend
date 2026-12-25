@@ -33,7 +33,7 @@ const ExamSchema = new mongoose.Schema(
     // Independent of examType (which distinguishes ONLINE candidate-portal
     // delivery from OMR bubble-sheet delivery). deliveryMode instead
     // answers "does this assessment accept scanned subjective/mixed
-    // answer scripts" (Master Phase 4 — see docs/XAMIGO_V2_OFFLINE_EVALUATION_INSPECTION.md
+    // answer scripts" (Master Phase 4 — see DOCS/history/XAMIGO_V2_OFFLINE_EVALUATION_INSPECTION.md
     // Part 13). Legacy exams default to ONLINE, preserving current
     // behavior exactly.
     deliveryMode: {
@@ -112,6 +112,34 @@ const ExamSchema = new mongoose.Schema(
     isActive: {
       type: Boolean,
       default: true,
+    },
+    // New AI-assisted authoring uses an explicit, server-controlled
+    // publication lifecycle. `null` is deliberately retained for every
+    // historical/manual exam so its existing isActive behaviour is unchanged.
+    // A DRAFT or VALIDATED assessment is never candidate/session available;
+    // only the finalization route may transition it to PUBLISHED + active.
+    publicationState: {
+      type: String,
+      enum: ['DRAFT', 'VALIDATED', 'PUBLISHED', null],
+      default: null,
+    },
+    authoringValidation: {
+      status: {
+        type: String,
+        enum: ['NOT_VALIDATED', 'VALID', 'INVALID', null],
+        default: null,
+      },
+      lastValidatedAt: { type: Date, default: null },
+      issues: { type: [mongoose.Schema.Types.Mixed], default: undefined },
+      questionCount: { type: Number, default: null, min: 0 },
+      totalMarks: { type: Number, default: null, min: 0 },
+    },
+    // OF assessments may opt into later learning insight. This records intent
+    // only; feedback/evaluation behaviour remains the resolver's frozen,
+    // backend-authoritative policy snapshot.
+    useResultsForLearningInsights: {
+      type: Boolean,
+      default: false,
     },
     // V2 context is additive. Null/default values preserve all legacy exams.
     // creationMode records which Step 1 flow the creator took; it never

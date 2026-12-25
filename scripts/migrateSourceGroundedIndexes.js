@@ -80,6 +80,20 @@ const run = async () => {
     { tenantId: 1, generationMode: 1, createdAt: -1 },
     { name: 'tenantId_1_generationMode_1_createdAt_-1' }
   );
+  await ensureIndex(
+    AIGenerationRun,
+    { tenantId: 1, requestHash: 1, status: 1, createdAt: -1 },
+    { name: 'tenantId_1_requestHash_1_status_1_createdAt_-1' }
+  );
+  await ensureIndex(
+    AIGenerationRun,
+    { tenantId: 1, activeRequestHash: 1 },
+    {
+      unique: true,
+      sparse: true,
+      name: 'tenantId_1_activeRequestHash_1_unique_sparse',
+    }
+  );
 
   await ensureIndex(
     NoveltySignature,

@@ -1,5 +1,6 @@
 import express from 'express';
 import Exam from '../models/Exam.js';
+import ExamDraft from '../models/ExamDraft.js';
 import ExamAttempt from '../models/ExamAttempt.js';
 import Answer from '../models/Answer.js';
 import ExamParticipant from '../models/ExamParticipant.js';
@@ -42,6 +43,7 @@ import { freezePaperTemplateOntoExam, PaperTemplateError } from '../services/pap
 import RubricTemplate from '../models/RubricTemplate.js';
 import QuestionPaper from '../models/QuestionPaper.js';
 import Question from '../models/Question.js';
+import Section from '../models/Section.js';
 import QuestionUsage from '../models/QuestionUsage.js';
 import { hasRole, hasAnyRole } from '../utils/userRoles.js';
 import { resolveAcademicVisibility, canOperateExam, canAuthorInCourseOffering } from '../services/academicAccessService.js';
@@ -50,6 +52,11 @@ import {
   canChangeExamDeliveryMode,
   countAnswerScriptsForExam,
 } from '../services/offlineEvaluation/offlineIntakeEligibilityService.js';
+import {
+  deriveAssessmentPublicationTransition,
+  resolveLearningInsightIntent,
+  validateAssessmentAuthoringStructure,
+} from '../services/assessmentFinalizationService.js';
 
 const router = express.Router();
 const SECTION_BASED_EXAM_TYPE = 'SECTION_BASED';
@@ -1390,6 +1397,137 @@ router.get('/:examId/audit', requireAuth, requireTenant, enforceTenantBoundaries
   }
 });
 
+// Server-backed wizard resume (product decision: a paused exam-creation
+// draft must be a real, individually resumable database row, not a single
+// browser-local slot, and must never become a real Exam document until the
+// 4-step wizard genuinely finishes). Deliberately a SEPARATE, lightweight
+// model rather than an early Exam row: `POST /exams` (above) already applies
+// ~20 plan-gated fields (certificates, languages, academic context, rubrics,
+// access control, ...) that the narrower `PUT /:examId` (below) does not —
+// reusing that full creation path safely for an early "shell" would mean
+// either duplicating all of that gating twice or expanding PUT's surface to
+// match it, both real regression risk for zero requested benefit. An
+// ExamDraft never touches Exam-creation validation/plan-limit logic at all;
+// the real Exam is still created exactly once, by the existing, untouched
+// Step 4 flow. Defined here, before the `/:examId` catch-all below, so a
+// literal `/drafts` path is never swallowed by the `:examId` wildcard.
+router.post(
+  '/drafts',
+  requireAuth,
+  requireTenant,
+  enforceTenantBoundaries,
+  requireRole('EXAM_CREATOR'),
+  [
+    body('title').optional().isString(),
+    body('currentStep').optional().isInt({ min: 1, max: 4 }),
+    body('completedSteps').optional().isArray(),
+    body('snapshot').optional().isObject(),
+  ],
+  async (req, res, next) => {
+    try {
+      const errors = validationResult(req);
+      if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
+      const draft = await ExamDraft.create({
+        tenantId: req.user.tenantId,
+        createdBy: req.user._id,
+        title: String(req.body.title || '').trim(),
+        currentStep: req.body.currentStep || 1,
+        completedSteps: req.body.completedSteps || [],
+        snapshot: req.body.snapshot || {},
+        lastSavedAt: new Date(),
+      });
+      return res.status(201).json({ draft });
+    } catch (error) {
+      return next(error);
+    }
+  }
+);
+
+router.get(
+  '/drafts',
+  requireAuth,
+  requireTenant,
+  enforceTenantBoundaries,
+  requireRole('EXAM_CREATOR'),
+  async (req, res, next) => {
+    try {
+      const drafts = await ExamDraft.find({ tenantId: req.user.tenantId, createdBy: req.user._id })
+        .select('title currentStep lastSavedAt createdAt updatedAt')
+        .sort({ updatedAt: -1 })
+        .lean();
+      return res.json({ drafts });
+    } catch (error) {
+      return next(error);
+    }
+  }
+);
+
+router.get(
+  '/drafts/:draftId',
+  requireAuth,
+  requireTenant,
+  enforceTenantBoundaries,
+  requireRole('EXAM_CREATOR'),
+  async (req, res, next) => {
+    try {
+      const draft = await ExamDraft.findOne({ _id: req.params.draftId, tenantId: req.user.tenantId, createdBy: req.user._id }).lean();
+      if (!draft) return res.status(404).json({ error: 'Draft not found.' });
+      return res.json({ draft });
+    } catch (error) {
+      return next(error);
+    }
+  }
+);
+
+router.patch(
+  '/drafts/:draftId',
+  requireAuth,
+  requireTenant,
+  enforceTenantBoundaries,
+  requireRole('EXAM_CREATOR'),
+  [
+    body('title').optional().isString(),
+    body('currentStep').optional().isInt({ min: 1, max: 4 }),
+    body('completedSteps').optional().isArray(),
+    body('snapshot').optional().isObject(),
+  ],
+  async (req, res, next) => {
+    try {
+      const errors = validationResult(req);
+      if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
+      const draft = await ExamDraft.findOne({ _id: req.params.draftId, tenantId: req.user.tenantId, createdBy: req.user._id });
+      if (!draft) return res.status(404).json({ error: 'Draft not found.' });
+      const { title, currentStep, completedSteps, snapshot } = req.body;
+      if (title !== undefined) draft.title = String(title).trim();
+      if (currentStep !== undefined) draft.currentStep = currentStep;
+      if (completedSteps !== undefined) draft.completedSteps = completedSteps;
+      if (snapshot !== undefined) draft.snapshot = snapshot;
+      draft.lastSavedAt = new Date();
+      await draft.save();
+      return res.json({ draft });
+    } catch (error) {
+      return next(error);
+    }
+  }
+);
+
+router.delete(
+  '/drafts/:draftId',
+  requireAuth,
+  requireTenant,
+  enforceTenantBoundaries,
+  requireRole('EXAM_CREATOR'),
+  async (req, res, next) => {
+    try {
+      const deleted = await ExamDraft.findOneAndDelete({ _id: req.params.draftId, tenantId: req.user.tenantId, createdBy: req.user._id });
+      if (!deleted) return res.status(404).json({ error: 'Draft not found.' });
+      return res.json({ success: true });
+    } catch (error) {
+      return next(error);
+    }
+  }
+);
+
 router.get('/:examId', requireAuth, requireTenant, enforceTenantBoundaries, async (req, res, next) => {
   try {
     const exam = await Exam.findById(req.params.examId).populate(
@@ -1461,10 +1599,11 @@ router.post(
     body('duration').optional().isInt({ min: 1 }).withMessage('Duration must be a positive number'),
     body('gracePeriod').optional().isInt({ min: 0 }),
     body('maxAttempts').optional().isInt({ min: 1 }),
+    body('isActive').optional().isBoolean(),
     body('showResultsImmediately').optional().isBoolean(),
     body('examType').optional().isString(),
     // Master Phase 4 — independent of examType (ONLINE/OMR). See
-    // docs/XAMIGO_V2_OFFLINE_EVALUATION_INSPECTION.md Part 13.
+    // DOCS/history/XAMIGO_V2_OFFLINE_EVALUATION_INSPECTION.md Part 13.
     body('deliveryMode').optional().isIn(['ONLINE', 'OFFLINE', 'HYBRID']),
     body('sections').optional().isArray(),
     body('timingMode').optional().isIn(['overall', 'section_based']),
@@ -1490,6 +1629,8 @@ router.post(
     body('assessmentPurpose').optional().isIn(['OF', 'FOR', 'AS']),
     body('academicContext').optional().isObject(),
     body('creatorOverrides').optional().isObject(),
+    body('publicationState').optional().isIn(['DRAFT']),
+    body('useResultsForLearningInsights').optional().isBoolean(),
   ],
   async (req, res, next) => {
     try {
@@ -1544,8 +1685,15 @@ router.post(
         rubricTemplateId = null,
         rubricTemplateIds = [],
         creatorOverrides = {},
+        publicationState = null,
+        useResultsForLearningInsights = false,
       } =
         req.body;
+
+      // The authoring client may request only a new DRAFT. Published is never
+      // client-selectable: it is a server transition after persisted structure
+      // validation. Existing callers that omit this field keep prior behaviour.
+      const isAuthoringDraft = publicationState === 'DRAFT';
 
       const duplicateExam = await findDuplicateExamByTitle({
         title,
@@ -1777,7 +1925,13 @@ router.post(
         duration: resolvedDuration,
         gracePeriod: gracePeriod || 0,
         maxAttempts: maxAttempts || 1,
-        isActive: isActive !== undefined ? isActive : true,
+        isActive: isAuthoringDraft ? false : (isActive !== undefined ? isActive : true),
+        publicationState: isAuthoringDraft ? 'DRAFT' : null,
+        authoringValidation: isAuthoringDraft ? { status: 'NOT_VALIDATED', issues: [] } : undefined,
+        useResultsForLearningInsights: resolveLearningInsightIntent({
+          purpose: assessmentPurpose,
+          requested: useResultsForLearningInsights,
+        }),
         showResultsImmediately: Boolean(showResultsImmediately),
         allowCertification: Boolean(allowCertification),
         passingPercentage: passingPercentage !== undefined
@@ -1883,9 +2037,11 @@ router.post(
         const { createRoleNotification } = await import('../services/notificationService.js');
         const creatorName = req.user.name || req.user.email || 'Exam creator';
         const basePayload = {
-          title: 'Exam Created',
-          message: `Exam "${exam.title}" was created by ${creatorName}.`,
-          type: 'exam_created',
+          title: isAuthoringDraft ? 'Assessment Draft Created' : 'Exam Created',
+          message: isAuthoringDraft
+            ? `Assessment draft "${exam.title}" was created by ${creatorName}. It remains inactive until finalized.`
+            : `Exam "${exam.title}" was created by ${creatorName}.`,
+          type: isAuthoringDraft ? 'assessment_draft_created' : 'exam_created',
           tenantId: exam.tenantId || null,
           examId: exam._id,
           createdBy: req.user._id,
@@ -1910,7 +2066,7 @@ router.post(
       res.locals.tenantId = exam.tenantId || null;
 
       // Non-blocking automatic package generation for online exams.
-      if (exam.examType !== OMR_EXAM_TYPE) {
+      if (!isAuthoringDraft && exam.examType !== OMR_EXAM_TYPE) {
         queueExamPackageRegeneration({
           examId: exam._id,
           userId: req.user._id,
@@ -1923,6 +2079,139 @@ router.post(
       res.status(201).json({ exam: withExamCode(exam) });
     } catch (error) {
       next(error);
+    }
+  }
+);
+
+const validateAndRecordAssessmentAuthoring = async (exam) => {
+  const questionPapers = await QuestionPaper.find({ examId: exam._id }).lean();
+  const paperIds = questionPapers.map((paper) => paper._id);
+  const [sections, questions] = paperIds.length
+    ? await Promise.all([
+      Section.find({ questionPaperId: { $in: paperIds } }).lean(),
+      Question.find({ questionPaperId: { $in: paperIds } }).lean(),
+    ])
+    : [[], []];
+  const validation = validateAssessmentAuthoringStructure({
+    exam,
+    questionPapers,
+    sections,
+    questions,
+  });
+
+  exam.authoringValidation = {
+    status: validation.valid ? 'VALID' : 'INVALID',
+    lastValidatedAt: new Date(),
+    issues: validation.issues,
+    questionCount: validation.summary.questionCount,
+    totalMarks: validation.summary.totalMarks,
+  };
+  // Validation is a real lifecycle checkpoint, but it never activates an
+  // assessment. Any structural problem explicitly returns it to DRAFT.
+  exam.publicationState = validation.valid ? 'VALIDATED' : 'DRAFT';
+  exam.isActive = false;
+  await exam.save();
+  return validation;
+};
+
+router.post(
+  '/:examId/authoring/validate',
+  requireAuth,
+  requireTenant,
+  enforceTenantBoundaries,
+  requireOwnershipOrAdmin,
+  async (req, res, next) => {
+    try {
+      const exam = await Exam.findOne({ _id: req.params.examId, ...req.tenantFilter });
+      if (!exam) return res.status(404).json({ error: 'Assessment not found.' });
+      if (!['DRAFT', 'VALIDATED'].includes(exam.publicationState)) {
+        return res.status(409).json({
+          error: 'Only an AI-assisted assessment draft can use authoring validation.',
+          publicationState: exam.publicationState || 'LEGACY',
+        });
+      }
+
+      const validation = await validateAndRecordAssessmentAuthoring(exam);
+      return res.status(validation.valid ? 200 : 409).json({
+        valid: validation.valid,
+        publicationState: exam.publicationState,
+        validation,
+        error: validation.valid ? undefined : validation.issues[0]?.message,
+      });
+    } catch (error) {
+      return next(error);
+    }
+  }
+);
+
+router.post(
+  '/:examId/authoring/finalize',
+  requireAuth,
+  requireTenant,
+  enforceTenantBoundaries,
+  requireOwnershipOrAdmin,
+  async (req, res, next) => {
+    try {
+      const exam = await Exam.findOne({ _id: req.params.examId, ...req.tenantFilter });
+      if (!exam) return res.status(404).json({ error: 'Assessment not found.' });
+      if (!['DRAFT', 'VALIDATED'].includes(exam.publicationState)) {
+        return res.status(409).json({
+          error: 'Only an AI-assisted assessment draft can be finalized through this route.',
+          publicationState: exam.publicationState || 'LEGACY',
+        });
+      }
+
+      // Revalidate on finalization; a client-visible VALIDATED state is not a
+      // substitute for the final server-side check immediately before publish.
+      const validation = await validateAndRecordAssessmentAuthoring(exam);
+      if (!validation.valid) {
+        return res.status(409).json({
+          error: validation.issues[0]?.message || 'The assessment draft is incomplete.',
+          valid: false,
+          publicationState: exam.publicationState,
+          validation,
+        });
+      }
+
+      Object.assign(exam, deriveAssessmentPublicationTransition({ valid: true }));
+      exam.questionCount = validation.summary.questionCount;
+      exam.totalMarks = validation.summary.totalMarks;
+      await exam.save();
+      await exam.populate('createdBy', 'name email');
+
+      await logAuditEvent(AUDIT_ACTIONS.EXAM_ENABLED, {
+        userId: req.user._id,
+        userEmail: req.user.email,
+        userName: req.user.name,
+        userRole: req.user.role,
+        tenantId: exam.tenantId || null,
+        resourceType: 'Exam',
+        resourceId: exam._id,
+        method: req.method,
+        path: req.path,
+        details: {
+          publicationState: exam.publicationState,
+          questionCount: validation.summary.questionCount,
+          totalMarks: validation.summary.totalMarks,
+        },
+      });
+
+      if (exam.examType !== OMR_EXAM_TYPE) {
+        queueExamPackageRegeneration({
+          examId: exam._id,
+          userId: req.user._id,
+          reason: 'EXAM_FINALIZED',
+          forceRegenerate: true,
+          examUpdatedAt: exam.updatedAt,
+        });
+      }
+
+      return res.json({
+        exam: withExamCode(exam),
+        validation,
+      });
+    } catch (error) {
+      return next(error);
     }
   }
 );
@@ -1983,10 +2272,11 @@ router.put(
     body('duration').optional().isInt({ min: 1 }),
     body('gracePeriod').optional().isInt({ min: 0 }),
     body('maxAttempts').optional().isInt({ min: 1 }),
+    body('isActive').optional().isBoolean(),
     body('showResultsImmediately').optional().isBoolean(),
     body('examType').optional().isString(),
     // Master Phase 4 — independent of examType (ONLINE/OMR). See
-    // docs/XAMIGO_V2_OFFLINE_EVALUATION_INSPECTION.md Part 13.
+    // DOCS/history/XAMIGO_V2_OFFLINE_EVALUATION_INSPECTION.md Part 13.
     body('deliveryMode').optional().isIn(['ONLINE', 'OFFLINE', 'HYBRID']),
     body('sections').optional().isArray(),
     body('timingMode').optional().isIn(['overall', 'section_based']),
@@ -2105,6 +2395,19 @@ router.put(
         accessControl,
       } =
         req.body;
+
+      // A draft/validated AI assessment can be edited, but it cannot be made
+      // candidate-available through the generic update endpoint. It must pass
+      // the persisted-structure check in /authoring/finalize first. Legacy
+      // exams use publicationState:null and retain their historic behaviour.
+      const requestsActivation = isActive === true || String(isActive).trim().toLowerCase() === 'true';
+      if (['DRAFT', 'VALIDATED'].includes(exam.publicationState) && requestsActivation) {
+        return res.status(409).json({
+          error: 'This assessment is still in authoring. Resolve its validation issues and finalize it before activation.',
+          publicationState: exam.publicationState,
+          validation: exam.authoringValidation || null,
+        });
+      }
 
       if (typeof title === 'string' && title.trim()) {
         const duplicateExam = await findDuplicateExamByTitle({

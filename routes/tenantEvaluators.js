@@ -138,9 +138,11 @@ router.patch('/:userId', [body('accessExpiresAt').optional({ nullable: true }).i
     // way (shouldn't normally happen, but keep the role and the flag in
     // sync rather than granting a flag with no role behind it).
     if (req.body.enabled === true && !hasRole(user, 'EVALUATOR')) {
-      const roles = new Set(Array.isArray(user.roles) && user.roles.length ? user.roles : [user.role]);
-      roles.add('EVALUATOR');
-      user.roles = Array.from(roles);
+      await addRole(user, 'EVALUATOR', {
+        actorId: req.user._id,
+        tenantId: req.user.tenantId,
+        accessExpiresAt: user.evaluatorAccess.accessExpiresAt || null,
+      });
     }
     await user.save();
     await logAuditEvent(req.body.accessExpiresAt !== undefined ? AUDIT_ACTIONS.EVALUATOR_ACCESS_EXPIRY_CHANGED : AUDIT_ACTIONS.EVALUATOR_CAPABILITY_ASSIGNED, { userId: req.user._id, userRole: req.user.role, tenantId: req.user.tenantId, resourceType: 'User', resourceId: user._id, details: { targetUserId: user._id, previous, current: user.evaluatorAccess } });

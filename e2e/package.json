@@ -1,0 +1,17 @@
+{
+  "name": "xamigo-e2e",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Authenticated browser smoke tests for Xamigo V2 Master Phase 2 (super admin, tenant admin, exam creator, candidate, evaluator).",
+  "type": "module",
+  "scripts": {
+    "test": "playwright test",
+    "test:managed": "PHASE5_E2E_MANAGED=true E2E_BASE_URL=http://127.0.0.1:5185 E2E_BACKEND_PORT=4105 playwright test",
+    "test:headed": "playwright test --headed",
+    "report": "playwright show-report"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.48.0",
+    "mongodb-memory-server": "^11.2.0"
+  }
+}

@@ -43,15 +43,35 @@ export const AI_ERROR_CODES = Object.freeze({
   AI_OUTPUT_VALIDATION_FAILED: 'AI_OUTPUT_VALIDATION_FAILED',
   AI_INPUT_TOO_LARGE: 'AI_INPUT_TOO_LARGE',
   AI_OPERATION_UNSUPPORTED: 'AI_OPERATION_UNSUPPORTED',
+  // Non-retryable client errors — a bad request the provider rejected (invalid
+  // params, malformed strict schema, auth/permission). Retrying or falling
+  // back to topic generation only wastes provider spend; the caller must fail.
+  AI_BAD_REQUEST: 'AI_BAD_REQUEST',
+  AI_SCHEMA_INVALID: 'AI_SCHEMA_INVALID',
 });
 
+// HTTP statuses that mean "your request is wrong" — never retried.
+export const AI_NON_RETRYABLE_STATUSES = Object.freeze(new Set([400, 401, 403, 404, 405, 409, 422]));
+
+export const isNonRetryableProviderError = (error) => {
+  const status = Number(error?.status ?? error?.statusCode ?? error?.response?.status);
+  if (Number.isFinite(status) && AI_NON_RETRYABLE_STATUSES.has(status)) return true;
+  return error?.code === AI_ERROR_CODES.AI_BAD_REQUEST
+    || error?.code === AI_ERROR_CODES.AI_SCHEMA_INVALID
+    || error?.code === AI_ERROR_CODES.AI_PROVIDER_NOT_CONFIGURED
+    || error?.code === AI_ERROR_CODES.AI_OPERATION_UNSUPPORTED;
+};
+
 export class AIEngineError extends Error {
-  constructor(code, message, { provider, operation, cause } = {}) {
+  constructor(code, message, { provider, operation, cause, status, providerCode } = {}) {
     super(message);
     this.name = 'AIEngineError';
     this.code = code;
     this.provider = provider || '';
     this.operation = operation || '';
     this.cause = cause || null;
+    // Preserved so callers (routes/ai.js) can classify TECHNICAL vs TRANSIENT.
+    this.status = Number.isFinite(Number(status ?? cause?.status)) ? Number(status ?? cause?.status) : undefined;
+    this.providerCode = providerCode || cause?.code || cause?.error?.code || '';
   }
 }

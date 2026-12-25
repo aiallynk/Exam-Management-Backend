@@ -69,20 +69,27 @@ describe('buildQuestionProvenance + toProvenanceView', () => {
       creatorInstruction: 'focus on the process',
       sourceReferences: [ref],
       groundingVerdict: 'SUPPORTED',
+      groundingMode: 'CONTEXT_DERIVED',
+      groundingConfidence: 0.73,
+      groundingBand: 'MEDIUM',
     });
     assert.deepEqual(p.chunkIds, ['c1', 'c2']);
     assert.deepEqual(p.sourceIds, ['src1']);
     assert.equal(p.revalidationState, 'CURRENT');
     assert.equal(p.groundingVerdict, 'SUPPORTED');
+    assert.equal(p.groundingMode, 'CONTEXT_DERIVED');
+    assert.equal(p.groundingBand, 'MEDIUM');
   });
 
   test('educator view exposes real book/chapter/page and NOTHING technical (spec Parts 2, 3, 31)', () => {
-    const view = toProvenanceView(buildQuestionProvenance({ generationMode: 'SOURCE_GROUNDED', sourceReferences: [ref], groundingVerdict: 'SUPPORTED' }));
+    const view = toProvenanceView(buildQuestionProvenance({ generationMode: 'SOURCE_GROUNDED', sourceReferences: [ref], groundingVerdict: 'SUPPORTED', groundingMode: 'DIRECT', groundingConfidence: 0.91, groundingBand: 'HIGH' }));
     assert.equal(view.sourceLabel, 'NCERT Grade VII Science');
     assert.equal(view.grounding, 'Verified');
     assert.equal(view.references[0].basedOn, 'NCERT Grade VII Science');
     assert.equal(view.references[0].pagesLabel, '12–14');
     assert.match(view.references[0].usageLabel, /Question concept/);
+    assert.equal(view.groundingMode, 'DIRECT');
+    assert.equal(view.groundingBand, 'HIGH');
     const json = JSON.stringify(view);
     for (const banned of ['evidenceChunkIdsInternal', 'evidenceHash', 'relevanceScoreInternal', 'noveltySignatures', 'cosine', 'embedding', 'vector', 'chunkId']) {
       assert.equal(json.includes(banned), false, `educator view must not contain ${banned}`);

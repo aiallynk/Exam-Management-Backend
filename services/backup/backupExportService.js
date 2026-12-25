@@ -29,9 +29,9 @@ export const buildTenantDependencyGraph = async ({ db, tenantId }) => {
 };
 
 const tenantFilterFor = (name, graph) => {
-  const byTenant = { tenantId: graph.tenantObjectId };
+  const byTenant = { $or: [{ tenantId: graph.tenantObjectId }, { tenant_id: graph.tenantObjectId }] };
   if (name === 'tenants') return { _id: graph.tenantObjectId };
-  if (name === 'users' || name === 'subtenants' || name === 'notifications' || name === 'notificationsettings' || name === 'creditrequests' || name === 'auditlogs' || name === 'ai_token_usage' || name === 'tenantfeaturebillings') return byTenant;
+  if (name === 'users' || name === 'subtenants' || name === 'notifications' || name === 'notificationsettings' || name === 'creditrequests' || name === 'auditlogs' || name === 'ai_token_usage' || name === 'tenantfeaturebillings' || name === 'ai_usage_events') return byTenant;
   if (name === 'exams') return filterOrNone('_id', graph.examIds);
   if (['questionpapers', 'examsessions', 'examparticipants', 'answerkeys', 'normalizationconfigs', 'exampackages', 'omrresults'].includes(name)) return { $or: [byTenant, filterOrNone('examId', graph.examIds)] };
   if (['questions', 'sections'].includes(name)) return { $or: [byTenant, filterOrNone('examId', graph.examIds), filterOrNone('questionPaperId', graph.paperIds), filterOrNone('paperId', graph.paperIds)] };
@@ -39,6 +39,26 @@ const tenantFilterFor = (name, graph) => {
   if (name === 'examattempts') return filterOrNone('_id', graph.attemptIds);
   if (name === 'answers' || name === 'submissions') return { $or: [byTenant, filterOrNone('attemptId', graph.attemptIds), filterOrNone('examId', graph.examIds)] };
   return byTenant;
+};
+export { tenantFilterFor };
+
+export const findForeignTenantRecords = (documents = [], tenantId, collectionName = '') => {
+  const expected = String(tenantId || '');
+  return documents.flatMap((document) => {
+    if (collectionName === 'tenants') {
+      return String(document?._id || '') === expected ? [] : [{ collection: collectionName, id: String(document?._id || ''), ownerTenantId: String(document?._id || '') }];
+    }
+    const owner = document?.tenantId || document?.tenant_id;
+    if (!owner) return [];
+    return String(owner) === expected ? [] : [{ collection: collectionName, id: String(document?._id || ''), ownerTenantId: String(owner) }];
+  });
+};
+
+export const assertSafetyBackupReady = (safety) => {
+  if (safety?.status !== 'COMPLETED' || !safety?.s3ObjectKey) {
+    throw Object.assign(new Error('Pre-restore safety backup was not confirmed in storage.'), { code: 'SAFETY_BACKUP_FAILED' });
+  }
+  return safety;
 };
 
 const redact = (value, key = '') => {
@@ -51,11 +71,11 @@ const writeCollection = async ({ db, name, filter, outputPath }) => {
   const writer = fsSync.createWriteStream(outputPath, { encoding: 'utf8' }); let count = 0; let bytes = 0;
   try { for await (const document of db.collection(name).find(filter)) { const line = `${EJSON.stringify(redact(document), { relaxed: false })}\n`; bytes += Buffer.byteLength(line); if (!writer.write(line)) await once(writer, 'drain'); count += 1; } writer.end(); await once(writer, 'finish'); return { count, bytes, checksum: sha256(await fs.readFile(outputPath)) }; } catch (error) { writer.destroy(); throw error; }
 };
-const createArchive = async ({ sourceDir, targetPath }) => new Promise((resolve, reject) => { const output = fsSync.createWriteStream(targetPath); const archive = archiver('tar', { gzip: true, gzipOptions: { level: 6 } }); output.on('close', resolve); output.on('error', reject); archive.on('error', reject); archive.pipe(output); archive.directory(sourceDir, false); archive.finalize(); });
+const createArchive = async ({ sourceDir, targetPath }) => new Promise((resolve, reject) => { const output = fsSync.createWriteStream(targetPath); const archive = archiver('tar', { gzip: true, gzipOptions: { level: 6 } }); let settled = false; const fail = (error) => { if (settled) return; settled = true; reject(error); }; output.on('close', () => { if (!settled) { settled = true; resolve(); } }); output.on('error', fail); archive.on('error', fail); archive.on('warning', fail); archive.pipe(output); archive.directory(sourceDir, false); archive.finalize(); });
 
 export const exportBackupPackage = async ({ backup, onProgress = async () => {} }) => {
   const db = mongoose.connection.db; if (!db) throw new Error('Database connection is not available.');
-  const workspace = await fs.mkdtemp(path.join(os.tmpdir(), `xamigo-${backup.uniqueId}-`)); const collectionDir = path.join(workspace, 'collections'); await fs.mkdir(collectionDir); await fs.mkdir(path.join(workspace, 'checksums'));
+  const workspace = await fs.mkdtemp(path.join(os.tmpdir(), `xamigo-${backup.uniqueId}-`)); const packageDir = path.join(workspace, 'package'); const collectionDir = path.join(packageDir, 'collections'); await fs.mkdir(collectionDir, { recursive: true }); await fs.mkdir(path.join(packageDir, 'checksums'));
   try {
     const all = (await db.listCollections().toArray()).map(({ name }) => name).filter((name) => !NEVER_EXPORT.has(name));
     const includeRequested = Array.isArray(backup.metadata?.includeCollections) ? backup.metadata.includeCollections : [];
@@ -65,8 +85,8 @@ export const exportBackupPackage = async ({ backup, onProgress = async () => {} 
     const counts = {}; const checksums = {}; let uncompressedSizeBytes = 0;
     for (let index = 0; index < selected.length; index += 1) { const name = selected[index]; await onProgress(Math.round(10 + (index / Math.max(selected.length, 1)) * 55), `Exporting ${name}`); const item = await writeCollection({ db, name, filter: graph ? tenantFilterFor(name, graph) : {}, outputPath: path.join(collectionDir, `${name}.jsonl`) }); counts[name] = item.count; checksums[`collections/${name}.jsonl`] = item.checksum; uncompressedSizeBytes += item.bytes; }
     const manifest = createBackupManifest({ backup, collections: selected, excludedCollections: all.filter((name) => !selected.includes(name)), recordCounts: counts, uncompressedSizeBytes });
-    await fs.writeFile(path.join(workspace, 'manifest.json'), JSON.stringify(manifest, null, 2)); await fs.writeFile(path.join(workspace, 'schema-version.json'), JSON.stringify({ schemaVersion: manifest.schemaVersion }, null, 2)); await fs.writeFile(path.join(workspace, 'checksums', 'sha256.json'), JSON.stringify(checksums, null, 2));
-    const archivePath = path.join(workspace, 'backup.tar.gz'); await onProgress(70, 'Compressing backup package'); await createArchive({ sourceDir: workspace, targetPath: archivePath }); const stat = await fs.stat(archivePath);
+    await fs.writeFile(path.join(packageDir, 'manifest.json'), JSON.stringify(manifest, null, 2)); await fs.writeFile(path.join(packageDir, 'schema-version.json'), JSON.stringify({ schemaVersion: manifest.schemaVersion }, null, 2)); await fs.writeFile(path.join(packageDir, 'checksums', 'sha256.json'), JSON.stringify(checksums, null, 2));
+    const archivePath = path.join(workspace, 'backup.tar.gz'); await onProgress(70, 'Compressing backup package'); await createArchive({ sourceDir: packageDir, targetPath: archivePath }); const stat = await fs.stat(archivePath);
     return { workspace, archivePath, manifest, recordCounts: counts, uncompressedSizeBytes, compressedSizeBytes: stat.size };
   } catch (error) { await fs.rm(workspace, { recursive: true, force: true }); throw error; }
 };

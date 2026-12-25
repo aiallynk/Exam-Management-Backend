@@ -8,6 +8,7 @@ import { runSourceIndexingPipeline } from '../knowledgeMemoryService.js';
 import { interpretGuidelineDocument } from '../guidelineInterpretationService.js';
 import { indexQuestionMemory } from '../questionMemoryService.js';
 import { logError } from '../../utils/logger.js';
+import { executeQuestionGenerationJob } from './questionGenerationJobHandler.js';
 
 const assertPayload = (payload, fields) => {
   for (const field of fields) {
@@ -16,10 +17,14 @@ const assertPayload = (payload, fields) => {
 };
 
 export const executeKnowledgeJob = async (jobType, { tenantId, correlationId, payload = {}, job = null }) => {
-  const jobId = job?.id || `${jobType}:${correlationId}`;
+  const jobId = job?.id || `${jobType}__${correlationId}`;
   const progress = async (value, message) => updateJobProgress(jobId, { progress: value, progressMessage: message, status: 'PROCESSING' });
 
   switch (jobType) {
+    case JOB_TYPES.QUESTION_GENERATION:
+      assertPayload(payload, ['generationRunId', 'userId']);
+      await progress(5, 'Preparing question generation');
+      return executeQuestionGenerationJob({ tenantId, generationRunId: payload.generationRunId, userId: payload.userId, jobId, onProgress: progress });
     case JOB_TYPES.CONTENT_INGESTION:
     case JOB_TYPES.CONTENT_INDEXING:
     case JOB_TYPES.CONTENT_EMBEDDING: {

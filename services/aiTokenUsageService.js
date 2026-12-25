@@ -2,10 +2,10 @@ import mongoose from 'mongoose';
 import AITokenUsage from '../models/AITokenUsage.js';
 import config from '../config/env.js';
 import { getRequestContext } from '../middleware/requestContext.js';
-import { estimateCostUsd, normalizeModelName } from '../utils/aiPricing.js';
+import { normalizeModelName } from '../utils/aiPricing.js';
 import { evaluateAiUsageAlertRules } from './systemAlertService.js';
 
-const VALID_REQUEST_STATUSES = new Set(['SUCCESS', 'FAILED']);
+const VALID_REQUEST_STATUSES = new Set(['SUCCESS', 'FAILED', 'TIMEOUT', 'CANCELLED', 'RATE_LIMITED', 'RETRIED', 'PARTIALLY_COMPLETED']);
 const DEFAULT_OPENAI_MODEL = 'gpt-4o-mini';
 const escapeRegex = (value) => String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const LEGACY_QUESTION_COUNT_MODEL_REGEX = new RegExp(
@@ -91,11 +91,22 @@ const resolveTokenUsage = (usage) => {
   const totalTokens = asNonNegativeInteger(
     explicitTotalTokens > 0 ? explicitTotalTokens : promptTokens + completionTokens
   );
+  const promptDetails = usageObject.prompt_tokens_details || usageObject.input_tokens_details || {};
+  const completionDetails = usageObject.completion_tokens_details || usageObject.output_tokens_details || {};
+  const cachedInputTokens = Math.min(promptTokens, asNonNegativeInteger(
+    promptDetails.cached_tokens ?? usageObject.cached_input_tokens ?? usageObject.cachedInputTokens ?? 0
+  ));
+  const reasoningTokens = asNonNegativeInteger(
+    completionDetails.reasoning_tokens ?? usageObject.reasoning_tokens ?? usageObject.reasoningTokens ?? 0
+  );
 
   return {
     prompt_tokens: promptTokens,
     completion_tokens: completionTokens,
     total_tokens: totalTokens,
+    cached_input_tokens: cachedInputTokens,
+    uncached_input_tokens: Math.max(promptTokens - cachedInputTokens, 0),
+    reasoning_tokens: reasoningTokens,
   };
 };
 
@@ -164,6 +175,106 @@ const inferFeatureFromPath = (path) => {
   return 'unknown';
 };
 
+const startOfTodayInKolkata = () => {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date());
+  const value = (type) => parts.find((part) => part.type === type)?.value;
+  return new Date(`${value('year')}-${value('month')}-${value('day')}T00:00:00+05:30`);
+};
+
+const recordEstimatedLedgerAlerts = async ({
+  record,
+  resolvedTenantId,
+  resolvedUserId,
+  costContext,
+  generatedImageCount,
+  resolvedRequestStatus,
+}) => {
+  if (!resolvedTenantId) return;
+  const thresholds = costContext?.settings?.alertThresholds || {};
+  const dayStart = startOfTodayInKolkata();
+  const pricedMatch = {
+    tenant_id: resolvedTenantId,
+    created_at: { $gte: dayStart },
+    pricing_source: { $ne: 'PRICING_UNAVAILABLE' },
+    pricing_status: { $ne: 'unpriced' },
+  };
+  const { default: AIUsageAnomaly } = await import('../models/AIUsageAnomaly.js');
+  const openOnce = async (kind, message, extra = {}) => {
+    const existing = await AIUsageAnomaly.findOne({
+      tenantId: resolvedTenantId,
+      kind,
+      created_at: { $gte: dayStart },
+      ...(extra.userId ? { userId: extra.userId } : {}),
+    }).select('_id').lean();
+    if (existing) return;
+    await AIUsageAnomaly.create({
+      usageId: record?._id || null,
+      tenantId: resolvedTenantId,
+      userId: extra.userId || resolvedUserId || null,
+      kind,
+      message,
+      severity: 'warning',
+    });
+  };
+  const [tenantSpend] = await AITokenUsage.aggregate([
+    { $match: pricedMatch },
+    { $group: { _id: null, cost: { $sum: { $ifNull: ['$estimated_cost_usd_scaled', 0] } } } },
+  ]);
+  const tenantLimit = Number(thresholds.dailyTenantSpendUsd || 0);
+  if (tenantLimit > 0 && Number(tenantSpend?.cost || 0) >= Math.round(tenantLimit * 1e8)) {
+    await openOnce(
+      'estimated_tenant_daily_spend',
+      `Estimated tenant daily AI spend reached $${tenantLimit}. This alert uses the Xamigo ledger, not a provider invoice.`
+    );
+  }
+  if (resolvedUserId) {
+    const [userSpend] = await AITokenUsage.aggregate([
+      { $match: { ...pricedMatch, user_id: resolvedUserId } },
+      { $group: { _id: null, cost: { $sum: { $ifNull: ['$estimated_cost_usd_scaled', 0] } } } },
+    ]);
+    const userLimit = Number(thresholds.dailyUserSpendUsd || 0);
+    if (userLimit > 0 && Number(userSpend?.cost || 0) >= Math.round(userLimit * 1e8)) {
+      await openOnce(
+        'estimated_user_daily_spend',
+        `Estimated user daily AI spend reached $${userLimit}. This alert uses the Xamigo ledger, not a provider invoice.`,
+        { userId: resolvedUserId }
+      );
+    }
+  }
+  const imageLimit = Number(thresholds.imageRequestsPerDay || 0);
+  if (generatedImageCount > 0 && imageLimit > 0) {
+    const imageRequests = await AITokenUsage.countDocuments({
+      tenant_id: resolvedTenantId,
+      created_at: { $gte: dayStart },
+      has_image: true,
+    });
+    if (imageRequests >= imageLimit) {
+      await openOnce(
+        'estimated_image_volume',
+        `Estimated image-generation volume reached ${imageRequests} requests today. This alert uses the Xamigo ledger, not a provider invoice.`
+      );
+    }
+  }
+  if (resolvedRequestStatus && resolvedRequestStatus !== 'SUCCESS') {
+    const failures = await AITokenUsage.countDocuments({
+      tenant_id: resolvedTenantId,
+      created_at: { $gte: new Date(Date.now() - 60 * 60 * 1000) },
+      request_status: { $in: ['FAILED', 'TIMEOUT', 'RATE_LIMITED'] },
+    });
+    if (failures >= 5) {
+      await openOnce(
+        'failure_surge',
+        `Estimated AI failure surge: ${failures} failed, timed-out, or rate-limited requests in the last hour. This alert uses the Xamigo ledger, not a provider invoice.`
+      );
+    }
+  }
+};
+
 export const trackAITokenUsage = async ({
   usage,
   feature,
@@ -175,8 +286,10 @@ export const trackAITokenUsage = async ({
   operation = '',
   usageCount = 1,
   questionCount = 0,
+  generationRunId = null,
   requestStatus = 'SUCCESS',
   errorMessage = '',
+  ledger = {},
 }) => {
   try {
     const resolvedUsage = resolveTokenUsage(usage);
@@ -199,37 +312,213 @@ export const trackAITokenUsage = async ({
     const resolvedModel = normalizeModelName(model) || 'unknown';
     const resolvedUsageCount = asPositiveInteger(usageCount, 1);
     const resolvedQuestionCount = asNonNegativeInteger(questionCount);
+    const resolvedGenerationRunId = toObjectIdOrNull(generationRunId);
     const resolvedRequestStatus = normalizeRequestStatus(requestStatus);
     const resolvedErrorMessage = normalizeErrorMessage(errorMessage);
-    const resolvedCostUsd =
-      promptTokens > 0 || completionTokens > 0 || totalTokens > 0 || imageCount > 0
-        ? estimateCostUsd({
-            model: resolvedModel,
-            promptTokens,
-            completionTokens,
-            totalTokens,
-            imageCount,
-          })
-        : 0;
+    const { getAiCostContext } = await import('./aiCost/aiCostContext.js');
+    const { calculateRequestCost, classifyAiOperation, mergeQuestionAllocation, selectRateCard } = await import('./aiCost/pricingEngine.js');
+    const { priceProviderAttempts } = await import('./aiCost/attemptAccounting.js');
+    const { toSafeNumber } = await import('../utils/money.js');
+    const costContext = await getAiCostContext();
+    const fxRate = Number(costContext.settings?.usdToInrRate) || 97;
+    const classified = classifyAiOperation(ledger.canonicalOperation || operation || resolvedFeature, {
+      feature: resolvedFeature,
+      module: ledger.module,
+      imageInputCount: ledger.imageInputCount,
+      generatedImageCount: ledger.generatedImageCount ?? imageCount,
+      hasImage: ledger.hasImage,
+      requestType: ledger.requestType,
+    });
+    const generatedImageCount = classified.imageGeneration ? asNonNegativeInteger(ledger.generatedImageCount ?? imageCount) : 0;
+    const imageInputCount = classified.imageInput && ledger.imageInputCount != null
+      ? asNonNegativeInteger(ledger.imageInputCount)
+      : 0;
+    const rateCard = selectRateCard(costContext.cards, { provider, model: resolvedModel, at: new Date() });
+    const singlePriced = calculateRequestCost({
+      inputTokens: promptTokens,
+      cachedInputTokens: resolvedUsage.cached_input_tokens,
+      outputTokens: completionTokens,
+      reasoningTokens: resolvedUsage.reasoning_tokens,
+      imageInputCount,
+      generatedImageCount,
+      rateCard,
+      fxRate,
+      questionCount: resolvedQuestionCount,
+    });
+    const attemptPriced = Array.isArray(ledger.attempts) && ledger.attempts.length
+      ? priceProviderAttempts({
+        attempts: ledger.attempts,
+        cards: costContext.cards,
+        provider,
+        fallbackModel: resolvedModel,
+        fxRate,
+        questionCount: resolvedQuestionCount,
+      })
+      : null;
+    const priced = attemptPriced ? {
+      ...singlePriced,
+      pricingSource: attemptPriced.pricingSource,
+      estimatedCostUsdScaled: attemptPriced.estimatedCostUsdScaled,
+      estimatedCostInrScaled: attemptPriced.estimatedCostInrScaled,
+      allocatedCostUsdScaled: attemptPriced.allocatedCostUsdScaled,
+      allocatedCostInrScaled: attemptPriced.estimatedCostInrScaled == null || !resolvedQuestionCount
+        ? null
+        : attemptPriced.estimatedCostInrScaled / BigInt(resolvedQuestionCount),
+      allocationMethod: attemptPriced.allocationMethod,
+      fxRateUsed: fxRate,
+      uncachedInputTokens: Math.max((attemptPriced.totals?.input || 0) - (attemptPriced.totals?.cached || 0), 0),
+    } : singlePriced;
+    const usageForRow = attemptPriced?.totals || {
+      input: promptTokens,
+      cached: resolvedUsage.cached_input_tokens,
+      output: completionTokens,
+      reasoning: resolvedUsage.reasoning_tokens,
+    };
+    const pricedUnavailable = priced.pricingSource === 'PRICING_UNAVAILABLE';
+    const pricingStatus = pricedUnavailable ? 'unpriced' : (priced.pricingSource === 'no_usage' ? 'no_usage' : 'calculated');
+    const resolvedCostUsd = pricingStatus === 'calculated' || pricingStatus === 'no_usage'
+      ? Number(priced.estimatedCostUsdScaled) / 100_000_000
+      : null;
+    const providerReconciliationStatus = String(process.env.OPENAI_ADMIN_KEY || '').trim() ? 'pending' : 'not_configured';
+    const rateCardSnapshot = rateCard ? {
+      provider: rateCard.provider,
+      model: rateCard.model,
+      effectiveFrom: rateCard.effectiveFrom || null,
+      inputUsdPerMillionTokens: rateCard.inputUsdPerMillionTokens ?? null,
+      cachedInputUsdPerMillionTokens: rateCard.cachedInputUsdPerMillionTokens ?? null,
+      outputUsdPerMillionTokens: rateCard.outputUsdPerMillionTokens ?? null,
+      reasoningUsdPerMillionTokens: rateCard.reasoningUsdPerMillionTokens ?? null,
+      imageGenerationUsdPerImage: rateCard.imageGenerationUsdPerImage ?? null,
+      embeddingUsdPerMillionTokens: rateCard.embeddingUsdPerMillionTokens ?? null,
+      fxRate,
+    } : null;
+    const snapshotUser = requestUser || {};
+    let resolvedUserName = String(ledger.userName || snapshotUser.name || '').slice(0, 200);
+    let resolvedUserEmail = String(ledger.userEmail || snapshotUser.email || '').slice(0, 200);
+    let resolvedUserRole = String(ledger.userRole || snapshotUser.role || '').slice(0, 80);
+    let resolvedTenantName = String(ledger.tenantName || '').slice(0, 200);
+    let resolvedTenantSlug = String(ledger.tenantSlug || '').slice(0, 80);
+    try {
+      if (resolvedUserId && !resolvedUserName) {
+        const user = await mongoose.connection.collection('users').findOne(
+          { _id: resolvedUserId },
+          { projection: { name: 1, email: 1, role: 1 } }
+        );
+        resolvedUserName = String(user?.name || '').slice(0, 200);
+        resolvedUserEmail = resolvedUserEmail || String(user?.email || '').slice(0, 200);
+        resolvedUserRole = resolvedUserRole || String(user?.role || '').slice(0, 80);
+      }
+      if (resolvedTenantId && !resolvedTenantName) {
+        const tenant = await mongoose.connection.collection('tenants').findOne(
+          { _id: resolvedTenantId },
+          { projection: { name: 1, code: 1 } }
+        );
+        resolvedTenantName = String(tenant?.name || '').slice(0, 200);
+        resolvedTenantSlug = resolvedTenantSlug || String(tenant?.code || '').slice(0, 80);
+      }
+    } catch (lookupError) {
+      console.error('[ai-token-usage] consumer lookup failed:', lookupError?.message || lookupError);
+    }
+    const storedQuestionIds = Array.isArray(ledger.questionIds) ? ledger.questionIds.map(toObjectIdOrNull).filter(Boolean) : [];
+    const allocation = mergeQuestionAllocation({
+      parentUsdScaled: pricedUnavailable ? null : priced.estimatedCostUsdScaled,
+      parentInrScaled: pricedUnavailable ? null : priced.estimatedCostInrScaled,
+      questionIds: storedQuestionIds,
+    });
 
     const record = await AITokenUsage.create({
       tenant_id: resolvedTenantId,
-      prompt_tokens: promptTokens,
-      completion_tokens: completionTokens,
-      total_tokens: totalTokens,
-      tokens_used: totalTokens,
+      prompt_tokens: usageForRow.input,
+      completion_tokens: usageForRow.output,
+      total_tokens: usageForRow.input + usageForRow.output,
+      tokens_used: usageForRow.input + usageForRow.output,
+      input_tokens: usageForRow.input,
+      output_tokens: usageForRow.output,
+      cached_input_tokens: usageForRow.cached,
+      uncached_input_tokens: priced.uncachedInputTokens,
+      reasoning_tokens: usageForRow.reasoning,
       usage_count: resolvedUsageCount,
       question_count: resolvedQuestionCount,
+      generation_run_id: resolvedGenerationRunId,
       feature: resolvedFeature,
       feature_type: resolvedFeature,
+      module: classified.module,
+      request_type: classified.requestType,
+      modality: classified.modality,
+      has_image: classified.hasImage,
+      image_input_count: imageInputCount,
+      generated_image_count: generatedImageCount,
       user_id: resolvedUserId,
+      user_name: resolvedUserName,
+      user_email: resolvedUserEmail,
+      user_role: resolvedUserRole,
+      tenant_name: resolvedTenantName,
+      tenant_slug: resolvedTenantSlug,
       model: resolvedModel,
+      model_snapshot: String(ledger.modelSnapshot || resolvedModel),
+      original_model: String(ledger.originalModel || resolvedModel),
+      final_model: resolvedModel,
       provider: String(provider || '').trim().toLowerCase(),
       operation: String(operation || feature || '').trim(),
-      cost_usd: resolvedCostUsd,
+      cost_usd: Number.isFinite(resolvedCostUsd) ? resolvedCostUsd : null,
+      estimated_cost_usd_scaled: pricingStatus === 'unpriced' ? null : toSafeNumber(priced.estimatedCostUsdScaled),
+      estimated_cost_inr_scaled: pricingStatus === 'unpriced' ? null : toSafeNumber(priced.estimatedCostInrScaled),
+      fx_rate_used: priced.fxRateUsed,
+      cost_components: priced.components || {},
+      allocation_method: allocation.questionIds.length ? (allocation.allocationMethod || priced.allocationMethod || '') : '',
+      allocated_cost_usd_scaled: allocation.allocatedUsdScaled == null ? null : toSafeNumber(allocation.allocatedUsdScaled),
+      allocated_cost_inr_scaled: allocation.allocatedInrScaled == null ? null : toSafeNumber(allocation.allocatedInrScaled),
+      pricing_source: priced.pricingSource,
+      pricing_status: pricingStatus,
+      lifecycle_role: classified.lifecycleRole || 'other',
+      attempts: attemptPriced?.attempts || [],
+      rate_card_model: priced.rateCardModel || rateCard?.model || '',
+      rate_card_id: rateCard?._id || null,
+      rate_card_effective_from: rateCard?.effectiveFrom ? new Date(rateCard.effectiveFrom) : null,
+      rate_card_snapshot: rateCardSnapshot,
+      reconciliation_status: providerReconciliationStatus,
       request_status: resolvedRequestStatus,
       error_message: resolvedErrorMessage,
+      error_code: String(ledger.errorCode || '').slice(0, 80),
+      error_type: String(ledger.errorType || '').slice(0, 80),
+      http_status: Number.isFinite(Number(ledger.httpStatus)) ? Number(ledger.httpStatus) : null,
+      latency_ms: asNonNegativeInteger(ledger.latencyMs),
+      retry_count: asNonNegativeInteger(ledger.retryCount),
+      timeout: resolvedRequestStatus === 'TIMEOUT',
+      correlation_id: String(ledger.correlationId || context?.req?.id || context?.req?.headers?.['x-request-id'] || '').slice(0, 120),
+      provider_request_id: String(ledger.providerRequestId || '').slice(0, 120),
+      provider_response_id: String(ledger.providerResponseId || '').slice(0, 120),
+      environment: String(process.env.NODE_ENV || ''),
+      reasoning_effort: String(ledger.reasoningEffort || '').slice(0, 40),
+      service_tier: String(ledger.serviceTier || '').slice(0, 40),
+      exam_id: toObjectIdOrNull(ledger.examId),
+      exam_name: String(ledger.examName || '').slice(0, 200),
+      question_id: toObjectIdOrNull(ledger.questionId),
+      question_ids: storedQuestionIds,
+      image_metadata: ledger.imageMetadata && typeof ledger.imageMetadata === 'object' ? ledger.imageMetadata : {},
+      question_type: String(ledger.questionType || '').slice(0, 80),
+      subject_name: String(ledger.subjectName || '').slice(0, 200),
+      difficulty: String(ledger.difficulty || '').slice(0, 40),
+      attempt_id: toObjectIdOrNull(ledger.attemptId),
+      batch_id: String(ledger.batchId || ledger.generationRunId || '').slice(0, 80),
+      batch_request: Boolean(ledger.batchRequest),
+      prompt_character_count: asNonNegativeInteger(ledger.promptCharacterCount),
+      response_character_count: asNonNegativeInteger(ledger.responseCharacterCount),
+      prompt_hash: String(ledger.promptHash || '').slice(0, 80),
+      provider_usage: ledger.providerUsage && typeof ledger.providerUsage === 'object' ? ledger.providerUsage : {
+        input_tokens: promptTokens,
+        cached_input_tokens: resolvedUsage.cached_input_tokens,
+        output_tokens: completionTokens,
+        reasoning_tokens: resolvedUsage.reasoning_tokens,
+      },
+      request_started_at: ledger.requestStartedAt ? new Date(ledger.requestStartedAt) : null,
+      completed_at: new Date(),
     });
+
+    if (context && record?._id) {
+      context.aiUsageEventIds = context.aiUsageEventIds || [];
+      context.aiUsageEventIds.push(String(record._id));
+    }
 
     if (resolvedRequestStatus === 'SUCCESS' && resolvedTenantId) {
       evaluateAiUsageAlertRules(resolvedTenantId).catch((ruleError) => {
@@ -239,6 +528,38 @@ export const trackAITokenUsage = async ({
         );
       });
     }
+
+    const requestCostLimit = Number(costContext.settings?.alertThresholds?.requestCostUsd || 0);
+    const tokenLimit = Number(costContext.settings?.alertThresholds?.tokensPerRequest || 0);
+    const retryCount = asNonNegativeInteger(ledger.retryCount);
+    const estimatedCostAlert = !pricedUnavailable && requestCostLimit > 0 && resolvedCostUsd > requestCostLimit;
+    const tokenAlert = tokenLimit > 0 && totalTokens > tokenLimit;
+    const retryAlert = retryCount >= 3;
+    if (estimatedCostAlert || tokenAlert || retryAlert) {
+      const kind = estimatedCostAlert
+        ? (generatedImageCount > 0 ? 'estimated_image_cost' : 'estimated_request_cost')
+        : (tokenAlert ? 'token_volume' : 'retry_surge');
+      const { default: AIUsageAnomaly } = await import('../models/AIUsageAnomaly.js');
+      AIUsageAnomaly.create({
+        usageId: record._id,
+        tenantId: resolvedTenantId,
+        userId: resolvedUserId,
+        kind,
+        message: `Estimated AI cost alert (${kind}). Estimated request cost ${Number.isFinite(resolvedCostUsd) ? `$${resolvedCostUsd.toFixed(6)}` : 'unavailable'}, ${totalTokens} tokens, retries ${retryCount}. This uses the Xamigo ledger, not a provider invoice.`,
+        severity: 'warning',
+      }).catch(() => {});
+    }
+
+    recordEstimatedLedgerAlerts({
+      record,
+      resolvedTenantId,
+      resolvedUserId,
+      costContext,
+      generatedImageCount,
+      resolvedRequestStatus,
+    }).catch((alertError) => {
+      console.error('[ai-token-usage] estimated ledger alert failed:', alertError?.message || alertError);
+    });
 
     if (process.env.NODE_ENV === 'development') {
       const failureSuffix = resolvedRequestStatus === 'FAILED' && resolvedErrorMessage
@@ -449,12 +770,21 @@ export const createTrackedImageGeneration = async ({
   }
 };
 
+// Creator question allowance = authoritative per-run charges
+// (AIGenerationRun.quotaChargedCount, committed once from acceptedCount) PLUS a
+// legacy compatibility term: usage rows NOT linked to a run
+// (generation_run_id null/missing), which are pre-cutover records. Run-linked
+// rows are excluded here so they are never double counted against the
+// authoritative term.
 export const getAIQuestionCountForTenantByWindow = async (tenantId, start, end) => {
   try {
     const resolvedTenantId = toObjectIdOrNull(tenantId);
     if (!resolvedTenantId) return 0;
     if (!(start instanceof Date) || Number.isNaN(start.getTime())) return 0;
     if (!(end instanceof Date) || Number.isNaN(end.getTime())) return 0;
+
+    const { getAuthoritativeChargedQuestionCount } = await import('./questionQuotaLedgerService.js');
+    const authoritative = await getAuthoritativeChargedQuestionCount(resolvedTenantId, start, end);
 
     const aggregation = await AITokenUsage.aggregate([
       {
@@ -463,6 +793,9 @@ export const getAIQuestionCountForTenantByWindow = async (tenantId, start, end) 
           feature: 'question_generation',
           request_status: 'SUCCESS',
           created_at: { $gte: start, $lt: end },
+          // Exclude rows belonging to a durable run — those are accounted for
+          // authoritatively above.
+          $or: [{ generation_run_id: null }, { generation_run_id: { $exists: false } }],
         },
       },
       {
@@ -500,7 +833,8 @@ export const getAIQuestionCountForTenantByWindow = async (tenantId, start, end) 
       },
     ]);
 
-    return asNonNegativeInteger(aggregation?.[0]?.totalQuestions);
+    const legacyDerived = asNonNegativeInteger(aggregation?.[0]?.totalQuestions);
+    return asNonNegativeInteger(authoritative + legacyDerived);
   } catch (error) {
     console.warn(
       '[ai-token-usage] failed to read tenant monthly AI question usage:',
@@ -610,5 +944,53 @@ export const getAIUsageCountForTenantByWindow = async (
       error?.message || error
     );
     return 0;
+  }
+};
+
+export const associatePersistedQuestionsWithUsage = async ({
+  questionIds = [],
+  generationRunId = null,
+  usageEventIds = [],
+  examId = null,
+  questionType = '',
+  difficulty = '',
+} = {}) => {
+  try {
+    const ids = questionIds.map(toObjectIdOrNull).filter(Boolean);
+    if (!ids.length) return { linked: 0 };
+    const context = getRequestContext();
+    const eventIds = [
+      ...(context?.aiUsageEventIds || []),
+      ...(Array.isArray(usageEventIds) ? usageEventIds : []),
+    ].map(toObjectIdOrNull).filter(Boolean);
+    const runId = toObjectIdOrNull(generationRunId);
+    const clauses = [];
+    if (eventIds.length) clauses.push({ _id: { $in: eventIds } });
+    if (runId) clauses.push({ generation_run_id: runId });
+    if (!clauses.length) return { linked: 0 };
+    const rows = await AITokenUsage.find({ $or: clauses });
+    const { mergeQuestionAllocation } = await import('./aiCost/pricingEngine.js');
+    for (const row of rows) {
+      const unavailable = row.pricing_source === 'PRICING_UNAVAILABLE' || row.estimated_cost_usd_scaled == null;
+      const allocation = mergeQuestionAllocation({
+        parentUsdScaled: unavailable ? null : row.estimated_cost_usd_scaled,
+        parentInrScaled: unavailable ? null : row.estimated_cost_inr_scaled,
+        existingIds: row.question_ids || [],
+        questionIds: ids,
+      });
+      row.question_ids = allocation.questionIds.map(toObjectIdOrNull).filter(Boolean);
+      if (row.question_ids.length === 1) row.question_id = row.question_ids[0];
+      row.allocation_method = allocation.allocationMethod;
+      row.allocated_cost_usd_scaled = allocation.allocatedUsdScaled == null ? null : Number(allocation.allocatedUsdScaled);
+      row.allocated_cost_inr_scaled = allocation.allocatedInrScaled == null ? null : Number(allocation.allocatedInrScaled);
+      if (!row.exam_id && examId) row.exam_id = toObjectIdOrNull(examId);
+      if (!row.question_type && questionType) row.question_type = String(questionType).slice(0, 80);
+      if (!row.difficulty && difficulty) row.difficulty = String(difficulty).slice(0, 40);
+      await row.save();
+    }
+    return { linked: rows.length };
+  } catch (error) {
+    console.error('[ai-token-usage] failed to associate questions with usage:', error?.message || error);
+    return { linked: 0 };
   }
 };

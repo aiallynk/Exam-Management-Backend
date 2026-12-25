@@ -6,6 +6,7 @@ import { AI_OPERATIONS } from './aiEngine/aiOperations.js';
 import {
   extractContentLibraryDocument,
   semanticChunkText,
+  semanticChunkDocument,
   computeChunkContentHash,
 } from './contentExtractionService.js';
 import { fetchUrlSourceSafely, SecureUrlFetchError } from './secureUrlFetchService.js';
@@ -14,6 +15,7 @@ import { logError } from '../utils/logger.js';
 import ContextSet from '../models/ContextSet.js';
 import ContextSource from '../models/ContextSource.js';
 import ContextChunk from '../models/ContextChunk.js';
+import Tenant from '../models/Tenant.js';
 
 const EMBEDDING_MODEL = () => getModelForOperation(AI_OPERATIONS.EMBEDDING);
 
@@ -174,6 +176,7 @@ export const persistChunks = async ({
   embeddings,
   contentHashes = [],
   sectionTitles = [],
+  chunkMetadata = [],
 }) => {
   const docs = texts.map((text, index) => ({
     tenantId,
@@ -183,8 +186,10 @@ export const persistChunks = async ({
     text,
     charCount: text.length,
     contentHash: contentHashes[index] || computeChunkContentHash(text),
-    sectionTitle: sectionTitles[index] || '',
+    sectionTitle: chunkMetadata[index]?.sectionTitle || sectionTitles[index] || '',
     sectionLevel: 'CHUNK',
+    pageStart: Number.isFinite(chunkMetadata[index]?.pageStart) ? chunkMetadata[index].pageStart : undefined,
+    pageEnd: Number.isFinite(chunkMetadata[index]?.pageEnd) ? chunkMetadata[index].pageEnd : undefined,
     embedding: embeddings[index],
     embeddingModel: EMBEDDING_MODEL(),
   }));
@@ -231,12 +236,47 @@ export const updateSourceStage = async (source, stage, extra = {}) => {
   return source;
 };
 
+// Source-Grounded generation source-count cap. Platform default
+// (sourceGroundedConfig.MAX_CONTEXT_SOURCES_PER_SET, env-configurable) with an
+// optional per-tenant override that only a Super Admin can set
+// (Tenant.subscription.customLimits.maxContextSourcesPerSet — see
+// routes/superAdmin.js PUT /subscriptions/tenants/:tenantId). Shared with
+// routes/ai.js so every enforcement point (upload, URL ingest, and the
+// generation request itself) resolves the exact same effective limit.
+export const resolveTenantMaxContextSources = (tenant = null) => {
+  const customLimits =
+    tenant?.subscription?.customLimits &&
+    typeof tenant.subscription.customLimits === 'object' &&
+    !Array.isArray(tenant.subscription.customLimits)
+      ? tenant.subscription.customLimits
+      : {};
+  const rawValue = customLimits.maxContextSourcesPerSet;
+  // IMPORTANT: check null/undefined/'' BEFORE calling Number() — this is a
+  // real schema field (models/Tenant.js, default: null), so a plain/lean
+  // tenant document always carries the key, unset tenants included, as
+  // `maxContextSourcesPerSet: null`. `Number(null) === 0` in JS; naively
+  // parsing first would silently turn every un-configured tenant's cap into
+  // 0 (no sources allowed at all) instead of "use the platform default".
+  if (rawValue === null || rawValue === undefined || rawValue === '') {
+    return sourceGroundedConfig.MAX_CONTEXT_SOURCES_PER_SET;
+  }
+  const parsed = Number(rawValue);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return sourceGroundedConfig.MAX_CONTEXT_SOURCES_PER_SET;
+  }
+  return Math.floor(parsed);
+};
+
 const ensureUnderSourceCap = async ({ tenantId, contextSetId }) => {
   if (!contextSetId) return;
-  const existingCount = await ContextSource.countDocuments({ tenantId, contextSetId });
-  if (existingCount >= sourceGroundedConfig.MAX_CONTEXT_SOURCES_PER_SET) {
+  const [existingCount, tenant] = await Promise.all([
+    ContextSource.countDocuments({ tenantId, contextSetId }),
+    Tenant.findById(tenantId).select('subscription.customLimits').lean(),
+  ]);
+  const maxContextSources = resolveTenantMaxContextSources(tenant);
+  if (existingCount >= maxContextSources) {
     throw new ContextIngestionError(
-      `A generation session may include at most ${sourceGroundedConfig.MAX_CONTEXT_SOURCES_PER_SET} sources.`,
+      `A generation session may include at most ${maxContextSources} sources.`,
       'SOURCE_CAP_EXCEEDED'
     );
   }
@@ -304,10 +344,18 @@ export const processStoredFileSource = async ({
   onProgress = async () => {},
   embedContext = {},
 }) => {
+  const startedAt = Date.now();
+  const timings = {};
   await updateSourceStage(source, 'EXTRACTING');
   await onProgress(20, 'Extracting content');
 
+  const extractionStartedAt = Date.now();
   const parsed = await extractDocumentText({ file, tenantId, userId, forLibrary });
+  timings.extractionMs = Date.now() - extractionStartedAt;
+  // The extraction adapter records OCR work separately when it actually
+  // occurred. Native/document parsing remains extraction-only, rather than
+  // pretending every file went through OCR.
+  timings.ocrMs = Number(parsed?.timings?.ocrMs) || 0;
   const text = String(parsed?.text || '').trim();
 
   source.extractionMethod = parsed?.extractionMethod || 'text';
@@ -325,7 +373,10 @@ export const processStoredFileSource = async ({
 
   await updateSourceStage(source, 'CHUNKING');
   await onProgress(40, 'Chunking content');
-  const chunks = semanticChunkText(text);
+  const chunkingStartedAt = Date.now();
+  const chunkRecords = semanticChunkDocument({ text, pageTexts: parsed?.pageTexts || [] });
+  timings.chunkingMs = Date.now() - chunkingStartedAt;
+  const chunks = chunkRecords.map((chunk) => chunk.text);
   if (!chunks.length) {
     return finalizeSourceFailure(source, 'No extractable text was found in this file.', 'SOURCE_EMPTY', { retryable: false });
   }
@@ -348,6 +399,7 @@ export const processStoredFileSource = async ({
   await updateSourceStage(source, 'EMBEDDING', { processedChunks: 0 });
   await onProgress(60, 'Embedding chunks');
 
+  const embeddingStartedAt = Date.now();
   const { embeddings, contentHashes } = await buildChunksWithIncrementalEmbeddings({
     tenantId,
     userId,
@@ -356,7 +408,9 @@ export const processStoredFileSource = async ({
     existingHashes,
     embedContext,
   });
+  timings.embeddingMs = Date.now() - embeddingStartedAt;
 
+  const persistenceStartedAt = Date.now();
   await ContextChunk.deleteMany({ tenantId, sourceId: source._id });
   await persistChunks({
     tenantId,
@@ -365,10 +419,19 @@ export const processStoredFileSource = async ({
     texts: chunks,
     embeddings,
     contentHashes,
+    chunkMetadata: chunkRecords,
   });
+  timings.persistenceMs = Date.now() - persistenceStartedAt;
 
   await updateSourceStage(source, 'INDEXING');
   await onProgress(90, 'Finalizing index');
+  timings.totalMs = Date.now() - startedAt;
+  source.processingPerformance = {
+    ...(source.processingPerformance || {}),
+    ...timings,
+    reusedIndex: false,
+    recordedAt: new Date(),
+  };
   return finalizeSourceSuccess(source, { extractedCharCount: text.length, chunkCount: chunks.length });
 };
 
@@ -419,6 +482,8 @@ export const ingestFileSource = async ({
 };
 
 export const ingestUrlSource = async ({ tenantId, userId, contextSetId = null, url, libraryFields = null, skipEmbedding = false }) => {
+  const startedAt = Date.now();
+  const timings = {};
   await ensureUnderSourceCap({ tenantId, contextSetId });
 
   const source = await ContextSource.create({
@@ -435,6 +500,7 @@ export const ingestUrlSource = async ({ tenantId, userId, contextSetId = null, u
   let extractionAttempted = false;
 
   try {
+    const extractionStartedAt = Date.now();
     const fetched = await fetchUrlSourceSafely({ url });
     source.resolvedIp = fetched.resolvedIp;
     source.fetchedAt = new Date();
@@ -443,6 +509,7 @@ export const ingestUrlSource = async ({ tenantId, userId, contextSetId = null, u
     source.sourceProvider = fetched.sourceProvider || 'WEB';
 
     let text;
+    let pageTexts = [];
     if (fetched.isBinary) {
       source.originalFilename = fetched.filename;
       source.extractionMethod = 'file-pipeline';
@@ -452,18 +519,24 @@ export const ingestUrlSource = async ({ tenantId, userId, contextSetId = null, u
         { tenantId, userId }
       );
       text = String(parsed?.text || '').trim();
+      pageTexts = Array.isArray(parsed?.pageTexts) ? parsed.pageTexts : [];
+      timings.ocrMs = Number(parsed?.timings?.ocrMs) || 0;
     } else {
       source.snapshotHash = fetched.snapshotHash;
       source.extractionMethod = fetched.contentType === 'application/pdf' ? 'pdf' : 'text';
       text = String(fetched.text || '').trim();
     }
+    timings.extractionMs = Date.now() - extractionStartedAt;
 
     if (!text) {
       await finalizeSourceFailure(source, 'No extractable text was found at this URL.', 'SOURCE_EMPTY', { retryable: false });
       return source;
     }
 
-    const chunks = libraryFields ? semanticChunkText(text) : chunkText(text);
+    const chunkingStartedAt = Date.now();
+    const chunkRecords = libraryFields ? semanticChunkDocument({ text, pageTexts }) : [];
+    const chunks = libraryFields ? chunkRecords.map((chunk) => chunk.text) : chunkText(text);
+    timings.chunkingMs = Date.now() - chunkingStartedAt;
     if (!chunks.length) {
       await finalizeSourceFailure(source, 'No extractable text was found at this URL.', 'SOURCE_EMPTY', { retryable: false });
       return source;
@@ -478,8 +551,26 @@ export const ingestUrlSource = async ({ tenantId, userId, contextSetId = null, u
       );
     }
 
+    const embeddingStartedAt = Date.now();
     const embeddings = await embedTexts(chunks, { tenantId, userId, sourceId: source._id });
-    await persistChunks({ tenantId, contextSetId, sourceId: source._id, texts: chunks, embeddings });
+    timings.embeddingMs = Date.now() - embeddingStartedAt;
+    const persistenceStartedAt = Date.now();
+    await persistChunks({
+      tenantId,
+      contextSetId,
+      sourceId: source._id,
+      texts: chunks,
+      embeddings,
+      chunkMetadata: chunkRecords,
+    });
+    timings.persistenceMs = Date.now() - persistenceStartedAt;
+    timings.totalMs = Date.now() - startedAt;
+    source.processingPerformance = {
+      ...(source.processingPerformance || {}),
+      ...timings,
+      reusedIndex: false,
+      recordedAt: new Date(),
+    };
     return finalizeSourceSuccess(source, { extractedCharCount: text.length, chunkCount: chunks.length });
   } catch (error) {
     if (libraryFields && !(error instanceof SecureUrlFetchError) && String(error?.message || '').startsWith(UNSUPPORTED_FILE_TYPE_MESSAGE_PREFIX)) {

@@ -1,10 +1,14 @@
 import ExamAttempt from '../models/ExamAttempt.js';
 import Exam from '../models/Exam.js';
 import AnswerScript from '../models/AnswerScript.js';
+import Answer from '../models/Answer.js';
+import Question from '../models/Question.js';
 import Enrollment from '../models/academic/Enrollment.js';
 import { buildAcademicListFilter, canOperateExam } from './academicAccessService.js';
 import { hasRole } from '../utils/userRoles.js';
 import { isExamResultsReleased } from '../utils/resultVisibility.js';
+
+const WEAK_AREA_GROUP_FIELDS = ['category', 'bloomLevel', 'difficulty'];
 
 // Staff must be authorized for THIS specific candidate, not merely hold a
 // role that resolves to *some* non-empty academic scope — resolveAcademicVisibility()
@@ -100,4 +104,86 @@ export const getCandidateAssessmentHistory = async (actor, candidateId, {
   }
 
   return { candidateId, items, total: items.length };
+};
+
+// A student's score trend plus a weakest-first breakdown by an existing
+// Question tagging dimension (category/bloomLevel/difficulty). Bounded to
+// data already reliably stored (Answer.isCorrect/pointsEarned/finalScore
+// against Question.points) — never guesses a score, and never persists or
+// aggregates the AI grader's free-text strengths/weaknesses commentary
+// (not stored anywhere queryable today).
+export const getCandidateWeakAreas = async (actor, candidateId, { groupBy = 'category' } = {}) => {
+  if (!(await canReadCandidateHistory(actor, candidateId))) {
+    const error = new Error('You are not authorized to view this candidate history.');
+    error.statusCode = 403;
+    throw error;
+  }
+  const resolvedGroupBy = WEAK_AREA_GROUP_FIELDS.includes(groupBy) ? groupBy : 'category';
+  const tenantId = actor.tenantId;
+  const isSelf = String(actor._id) === String(candidateId);
+
+  const attempts = await ExamAttempt.find({ tenantId, userId: candidateId, isCompleted: true })
+    .select('_id examId scoreSummary.percentage submittedAt createdAt')
+    .sort({ createdAt: 1 })
+    .lean();
+
+  const examIds = [...new Set(attempts.map((attempt) => String(attempt.examId)))];
+  const exams = await Exam.find({ _id: { $in: examIds }, tenantId }).lean();
+  const examById = new Map(exams.map((exam) => [String(exam._id), exam]));
+
+  // Self-view respects the same results-release gate as the existing
+  // assessment-history endpoint; staff (teacher/admin/creator) views are not
+  // gated by release since they are reviewing progress, not receiving a result.
+  const visibleAttempts = attempts.filter((attempt) => {
+    const exam = examById.get(String(attempt.examId));
+    if (!exam) return false;
+    return !isSelf || isExamResultsReleased(exam);
+  });
+
+  const scoreTrend = visibleAttempts.map((attempt) => {
+    const exam = examById.get(String(attempt.examId));
+    return {
+      attemptId: attempt._id,
+      examId: attempt.examId,
+      examTitle: exam?.title || '',
+      percentage: attempt.scoreSummary?.percentage ?? null,
+      attemptedAt: attempt.submittedAt || attempt.createdAt,
+    };
+  });
+
+  const attemptIds = visibleAttempts.map((attempt) => attempt._id);
+  const answers = attemptIds.length
+    ? await Answer.find({ attemptId: { $in: attemptIds } })
+      .select('questionId isCorrect pointsEarned finalScore')
+      .lean()
+    : [];
+  const questionIds = [...new Set(answers.map((answer) => String(answer.questionId)))];
+  const questions = questionIds.length
+    ? await Question.find({ _id: { $in: questionIds } }).select(`${resolvedGroupBy} points`).lean()
+    : [];
+  const questionById = new Map(questions.map((question) => [String(question._id), question]));
+
+  const buckets = new Map();
+  for (const answer of answers) {
+    const question = questionById.get(String(answer.questionId));
+    if (!question || !question.points) continue;
+    const resolvedScore = answer.finalScore ?? answer.pointsEarned
+      ?? (typeof answer.isCorrect === 'boolean' ? (answer.isCorrect ? question.points : 0) : null);
+    if (resolvedScore == null) continue;
+    const key = String(question[resolvedGroupBy] || '').trim() || 'Uncategorized';
+    const bucket = buckets.get(key) || { key, answeredCount: 0, sumPercent: 0 };
+    bucket.answeredCount += 1;
+    bucket.sumPercent += Math.min(100, (resolvedScore / question.points) * 100);
+    buckets.set(key, bucket);
+  }
+
+  const weakAreas = [...buckets.values()]
+    .map((bucket) => ({
+      key: bucket.key,
+      answeredCount: bucket.answeredCount,
+      avgPercent: Math.round(bucket.sumPercent / bucket.answeredCount),
+    }))
+    .sort((a, b) => a.avgPercent - b.avgPercent);
+
+  return { candidateId, groupBy: resolvedGroupBy, totalAttempts: visibleAttempts.length, scoreTrend, weakAreas };
 };

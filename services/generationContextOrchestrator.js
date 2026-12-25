@@ -31,6 +31,7 @@ const resolveSourceIdsForMode = async ({
   academicContext = {},
   topic = '',
 }) => {
+  const startedAt = Date.now();
   const mode = String(contextMode || CONTEXT_MODES.STANDARD).toUpperCase();
   if (mode === CONTEXT_MODES.STANDARD) return { mode, sourceIds: [], libraryResourceIds: [] };
 
@@ -79,7 +80,13 @@ export const buildGenerationContext = async ({
   contextMode = CONTEXT_MODES.STANDARD,
   creatorInstructions = '',
   instructions = '',
+  // Source-grounded generation validates tenant ownership/readiness before
+  // it plans evidence.  The scalable evidence planner then performs the
+  // single type-family retrieval pass.  This avoids an unauthorized or
+  // duplicate generic retrieval just to resolve a source selection.
+  deferEvidenceRetrieval = false,
 }) => {
+  const startedAt = Date.now();
   const mode = String(contextMode || CONTEXT_MODES.STANDARD).toUpperCase();
   const visibility = await resolveAcademicVisibility(user);
 
@@ -106,6 +113,7 @@ export const buildGenerationContext = async ({
 
   if (mode === CONTEXT_MODES.STANDARD) return base;
 
+  const sourceResolutionStartedAt = Date.now();
   const { sourceIds, libraryResourceIds } = await resolveSourceIdsForMode({
     user,
     contextMode: mode,
@@ -114,6 +122,7 @@ export const buildGenerationContext = async ({
     academicContext,
     topic,
   });
+  const sourceResolutionMs = Date.now() - sourceResolutionStartedAt;
 
   if (!sourceIds.length) {
     // STRICT_SOURCE still refuses (its UI copy promises "only from selected
@@ -123,12 +132,30 @@ export const buildGenerationContext = async ({
     if (mode === CONTEXT_MODES.STRICT_SOURCE) {
       throw new InsufficientContextError('Insufficient source material for Strict Source Only generation.', 'NO_READY_SOURCES');
     }
-    return { ...base, selectedLibraryResourceIds: libraryResourceIds || [], contextShortfall: { reason: 'NO_READY_SOURCES' } };
+    return {
+      ...base,
+      selectedLibraryResourceIds: libraryResourceIds || [],
+      contextShortfall: { reason: 'NO_READY_SOURCES' },
+      performance: { sourceResolutionMs, embeddingMs: 0, retrievalMs: 0, totalMs: Date.now() - startedAt },
+    };
+  }
+
+  if (deferEvidenceRetrieval) {
+    return {
+      ...base,
+      contextMode: mode,
+      selectedLibraryResourceIds: libraryResourceIds,
+      selectedContextSourceIds: sourceIds,
+      performance: { sourceResolutionMs, embeddingMs: 0, retrievalMs: 0, totalMs: Date.now() - startedAt },
+    };
   }
 
   const queryText = buildQueryText({ topic, instructions: creatorInstructions || instructions, questionTypes: questionBlueprint?.questionTypes });
+  const embeddingStartedAt = Date.now();
   const queryEmbedding = await embedSingleText(queryText, { tenantId: visibility.tenantId, userId: user._id });
+  const embeddingMs = Date.now() - embeddingStartedAt;
 
+  const retrievalStartedAt = Date.now();
   let retrievedChunks = await vectorSearchContextChunks({
     tenantId: visibility.tenantId,
     sourceIds,
@@ -143,6 +170,7 @@ export const buildGenerationContext = async ({
       topK: sourceGroundedConfig.RETRIEVAL_TOP_K,
     });
   }
+  const retrievalMs = Date.now() - retrievalStartedAt;
 
   if (!retrievedChunks.length && mode === CONTEXT_MODES.STRICT_SOURCE) {
     throw new InsufficientContextError('Insufficient relevant institution material for Strict Source Only generation.', 'INSUFFICIENT_SOURCE_CONTEXT');
@@ -181,6 +209,7 @@ export const buildGenerationContext = async ({
       selectedChunks: retrievedChunks.length,
       selectedContextTokens: budgeted.usedTokens,
     },
+    performance: { sourceResolutionMs, embeddingMs, retrievalMs, totalMs: Date.now() - startedAt },
     sourceProvenance: retrievedChunks.map((chunk, index) => ({
       chunkIndex: index + 1,
       sourceId: chunk.sourceId,

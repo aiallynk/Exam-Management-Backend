@@ -874,6 +874,7 @@ router.post('/:id/evaluated-derivative/regenerate', ...intake, async (req, res, 
       uploaderId: script.createdBy || req.user._id,
       batchId: script.batchId,
       version: Number(script.processingMeta?.retryCount || 0) + 2,
+      replaceFinished: true,
     });
     script.status = 'FINALIZING';
     script.statusReason = '';
@@ -991,6 +992,7 @@ router.post('/:id/map-candidate', ...intake, [body('candidateId').notEmpty()], a
       uploaderId: script.createdBy || req.user._id,
       batchId: script.batchId,
       version: Number(script.processingMeta?.retryCount || 0) + 2,
+      replaceFinished: true,
     });
     return res.json({ item: script, queue: queued });
   } catch (err) { return next(err); }
@@ -1087,7 +1089,7 @@ router.post('/:id/retry', ...intake, async (req, res, next) => {
     }
     const version = Number(script.processingMeta?.retryCount || 0) + 2;
     const queued = await enqueueAnswerScriptStage({
-      stage, scopeId, version,
+      stage, scopeId, version, replaceFinished: true,
       answerScriptId: script._id, tenantId: script.tenantId,
       uploaderId: script.createdBy || req.user._id, batchId: script.batchId,
     });

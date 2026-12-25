@@ -45,7 +45,7 @@ export function validateObjectIds(...paramNames) {
     const errors = [];
     
     for (const paramName of paramNames) {
-      const value = req.query[paramName] || req.body[paramName];
+      const value = req.query[paramName] || req.body?.[paramName];
       if (value && !isValidObjectId(value)) {
         errors.push({
           field: paramName,
@@ -65,6 +65,17 @@ export function validateObjectIds(...paramNames) {
   };
 }
 
+export function validateStringQueryParams(...paramNames) {
+  return (req, res, next) => {
+    for (const paramName of paramNames) {
+      if (req.query[paramName] !== undefined && typeof req.query[paramName] !== 'string') {
+        return res.status(400).json({ error: 'Invalid filter format', field: paramName });
+      }
+    }
+    return next();
+  };
+}
+
 /**
  * Sanitize pagination parameters
  * Ensures page and limit are valid numbers with reasonable limits
@@ -78,4 +89,3 @@ export function sanitizePagination(req, res, next) {
   
   next();
 }
-

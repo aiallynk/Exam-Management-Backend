@@ -4,11 +4,7 @@ import { requireRole } from '../middleware/roles.js';
 import { requireTenant } from '../middleware/multiTenant.js';
 import { aiRateLimiter, uploadRateLimiter } from '../middleware/rateLimiter.js';
 import { enforceContextSourceLimit } from '../middleware/planLimits.js';
-import {
-  QuestionDistributionError,
-  generateQuestions,
-  extractQuestionsFromContent,
-} from '../services/aiService.js';
+import { extractQuestionsFromContent } from '../services/aiService.js';
 import {
   requireTenantFeature,
   resolveTenantFeature,
@@ -18,17 +14,26 @@ import {
   ingestFileSource,
   ingestUrlSource,
   getOrCreateContextSet,
+  resolveTenantMaxContextSources,
 } from '../services/contextIngestionService.js';
-import { generateWithNoveltyAndGrounding } from '../services/candidatePoolOrchestratorService.js';
 import { mapFrameworkMemoryPolicy } from '../services/questionMemoryService.js';
 import { buildTenantOwnedSourceFilter } from '../services/contextRetrievalService.js';
 import { assertContentSourcesSelectable, ContentLibraryError } from '../services/contentLibraryService.js';
 import { resolveLibraryResourcesToContextSourceIds } from '../services/libraryResourceService.js';
 import { buildGenerationContext, CONTEXT_MODES, InsufficientContextError } from '../services/generationContextOrchestrator.js';
 import { resolveGenerationStrategy } from '../services/groundedGenerationService.js';
-import { computeShortfallDistribution } from '../utils/sourceGroundedFulfilment.js';
+import { canGenerateAiSupplement, computeShortfallDistribution } from '../utils/sourceGroundedFulfilment.js';
 import { buildFrozenSourceReferences, buildQuestionProvenance } from '../services/questionProvenanceService.js';
-import { buildGenerationEvidencePlan, summarizeEvidencePlan } from '../services/sourceDiscoveryService.js';
+import { planQuestionSlots } from '../services/generationSlotPlannerService.js';
+import {
+  getOrCreateEvidencePlan,
+  materializeEvidencePlan,
+  sourceVersionFingerprint,
+  summarizeScalableEvidencePlan,
+  readySourceFastPathMetrics,
+} from '../services/evidencePlanService.js';
+import { generatePlannedSourceGroundedQuestions } from '../services/scalableSourceGroundedGenerationService.js';
+import { generateStandardQuestionsInShards } from '../services/standardGenerationShardingService.js';
 import { recordGenerationEvent } from '../services/questionHistoryService.js';
 import { qualityGateQuestionsAgainstSpecification, resolveAssessmentSpecification } from '../services/assessmentSpecificationResolver.js';
 import ContextSet from '../models/ContextSet.js';
@@ -48,7 +53,12 @@ import {
   buildImportExtractionReport,
   documentMapQuestionsToImportRows,
 } from '../services/questionImportExtractionService.js';
-import { body, validationResult } from 'express-validator';
+import { body, query, validationResult } from 'express-validator';
+import {
+  ACTIVE_QUESTION_GENERATION_STATUSES,
+  buildGenerationRequestHash,
+  questionGenerationQueuePriority,
+} from '../services/questionGenerationJobPolicyService.js';
 import multer from 'multer';
 import path from 'path';
 import pdfParse from 'pdf-parse';
@@ -93,6 +103,30 @@ import {
   normalizeTenantExtraCredits,
 } from '../utils/creditSystem.js';
 import Exam from '../models/Exam.js';
+import { dispatchJob, JOB_TYPES } from '../services/jobs/jobDispatcherService.js';
+import {
+  classifyGenerationError,
+  generationErrorCodeFor,
+  GENERATION_FAILURE_CLASS,
+} from '../services/jobs/generationFailureClassification.js';
+import { commitRunQuota } from '../services/questionQuotaLedgerService.js';
+import { applyRunProviderTelemetry } from '../services/generationRunTelemetryService.js';
+import { getRequestContext } from '../middleware/requestContext.js';
+import { runSourceSufficiencyPreflight } from '../services/sourceSufficiencyPreflightService.js';
+import { getContentIntelligenceDiagnostics } from '../services/contentIntelligenceDiagnosticsService.js';
+import { buildDeliveredSourceCoverage } from '../services/sourceCoverageService.js';
+import { applyFinalGenerationQualityGate } from '../services/finalGenerationQualityGate.js';
+import { cleanSourceStimulusText } from '../services/sourceStimulusPresentationService.js';
+import {
+  assertSourceStimulusResponseTypes,
+  normalizeSourceStimulusPlan,
+  SourceStimulusPlanError,
+} from '../services/sourceStimulusService.js';
+import {
+  QUESTION_GENERATION_RUN_STATUS,
+  isPartialSuccessStatus,
+  isTerminalQuestionGenerationRunStatus,
+} from '../services/questionGenerationRunStatusService.js';
 
 const handleMulterUploadError = (err, req, res, next) => {
   if (!err) {
@@ -1129,13 +1163,18 @@ router.post(
         contextSetId: req.body.contextSetId,
       });
 
-      // 10-source cap: authoritative check, done server-side against the
-      // real count before any parse/embed work — never trust a
-      // client-side count (master prompt §5, §27).
-      const existingCount = await ContextSource.countDocuments({ tenantId, contextSetId: contextSet._id });
-      if (existingCount >= sourceGroundedConfig.MAX_CONTEXT_SOURCES_PER_SET) {
+      // Source-count cap: authoritative check, done server-side against the
+      // real count before any parse/embed work — never trust a client-side
+      // count (master prompt §5, §27). Platform default, Super-Admin-overridable per tenant.
+      const [existingCount, tenantForSourceCap] = await Promise.all([
+        ContextSource.countDocuments({ tenantId, contextSetId: contextSet._id }),
+        Tenant.findById(tenantId).select('subscription.customLimits').lean(),
+      ]);
+      const maxContextSources = resolveTenantMaxContextSources(tenantForSourceCap);
+      if (existingCount >= maxContextSources) {
         return res.status(400).json({
-          error: `A generation session may include at most ${sourceGroundedConfig.MAX_CONTEXT_SOURCES_PER_SET} sources.`,
+          error: `A generation session may include at most ${maxContextSources} sources.`,
+          code: 'MAX_CONTEXT_SOURCES_EXCEEDED',
         });
       }
 
@@ -1157,6 +1196,53 @@ router.post(
       next(error);
     }
   }
+);
+
+// Browser display counts are diagnostic observations, never input to quota,
+// authorization or result selection. Keeping them separately prevents the
+// durable run's count chain from ending in permanently-null client fields
+// while retaining the server's final payload as the only authoritative count.
+router.post(
+  '/question-generation-jobs/:runId/client-telemetry',
+  requireAuth,
+  requireTenant,
+  requireRole('EXAM_CREATOR', 'TENANT_ADMIN'),
+  async (req, res, next) => {
+    try {
+      const run = await AIGenerationRun.findOne({ _id: req.params.runId, tenantId: req.user.tenantId });
+      if (!run || !canReadGenerationRun(req.user, run)) return res.status(404).json({ error: 'Generation job not found.' });
+      if (!isTerminalQuestionGenerationRunStatus(run.status)) {
+        return res.status(409).json({ error: 'Client display telemetry can be recorded only after generation settles.', code: 'GENERATION_NOT_TERMINAL' });
+      }
+      const received = Number(req.body?.frontendReceivedCount);
+      const displayed = Number(req.body?.frontendDisplayedCount);
+      const valid = (value) => Number.isInteger(value) && value >= 0 && value <= Math.max(Number(run.requestedCount) || 0, Number(run.acceptedCount) || 0);
+      if (!valid(received) || !valid(displayed)) {
+        return res.status(422).json({
+          error: 'Frontend question counts must be non-negative integers within this run\'s requested count.',
+          code: 'INVALID_CLIENT_COUNT_TELEMETRY',
+        });
+      }
+      run.performance = {
+        ...(run.performance || {}),
+        countTelemetry: {
+          ...(run.performance?.countTelemetry || {}),
+          frontendReceivedCount: received,
+          frontendDisplayedCount: displayed,
+          clientReportedAt: new Date().toISOString(),
+        },
+      };
+      run.markModified('performance');
+      await run.save();
+      return res.json({
+        runId: run._id,
+        frontendReceivedCount: received,
+        frontendDisplayedCount: displayed,
+      });
+    } catch (error) {
+      return next(error);
+    }
+  },
 );
 
 router.post(
@@ -1183,10 +1269,15 @@ router.post(
         contextSetId: req.body.contextSetId,
       });
 
-      const existingCount = await ContextSource.countDocuments({ tenantId, contextSetId: contextSet._id });
-      if (existingCount >= sourceGroundedConfig.MAX_CONTEXT_SOURCES_PER_SET) {
+      const [existingCount, tenantForSourceCap] = await Promise.all([
+        ContextSource.countDocuments({ tenantId, contextSetId: contextSet._id }),
+        Tenant.findById(tenantId).select('subscription.customLimits').lean(),
+      ]);
+      const maxContextSources = resolveTenantMaxContextSources(tenantForSourceCap);
+      if (existingCount >= maxContextSources) {
         return res.status(400).json({
-          error: `A generation session may include at most ${sourceGroundedConfig.MAX_CONTEXT_SOURCES_PER_SET} sources.`,
+          error: `A generation session may include at most ${maxContextSources} sources.`,
+          code: 'MAX_CONTEXT_SOURCES_EXCEEDED',
         });
       }
 
@@ -1260,13 +1351,7 @@ router.delete(
   }
 );
 
-router.post(
-  '/generate-questions',
-  aiRateLimiter, // Rate limit AI operations
-  requireAuth,
-  requireTenant,
-  requireRole('EXAM_CREATOR', 'TENANT_ADMIN'), // Only EXAM_CREATOR and TENANT_ADMIN can generate questions
-  [
+export const generationValidationRules = [
     // Topic is required for STANDARD generation but optional for
     // Source-Grounded generation (master prompt §15/§24/§41) — the
     // uploaded/linked source material itself is sufficient context there,
@@ -1288,6 +1373,7 @@ router.post(
     body('difficulty').isIn(['easy', 'medium', 'hard', 'ultra_hard']).withMessage('Invalid difficulty'),
     body('questionTypes').isArray().withMessage('Question types must be an array'),
     body('questionTypeDistribution').optional().isArray().withMessage('Question type distribution must be an array'),
+    body('sourceStimulus').optional().isObject({ strict: true }).withMessage('sourceStimulus must be an object'),
     body('questionSorting').optional().isIn(['MIX_ALL', 'GROUP_BY_TYPE', 'ALTERNATING', 'CUSTOM']).withMessage('Invalid question sorting'),
     body('questionSortPattern').optional().isArray().withMessage('Question sort pattern must be an array'),
     body('enableImageQuestions').optional().isBoolean().withMessage('enableImageQuestions must be boolean'),
@@ -1313,8 +1399,12 @@ router.post(
     body('contextSourceIds.*').optional().isMongoId().withMessage('Invalid contextSourceIds entry'),
     body('libraryResourceIds').optional().isArray({ max: 10 }).withMessage('libraryResourceIds must be an array of at most 10 items'),
     body('libraryResourceIds.*').optional().isMongoId().withMessage('Invalid libraryResourceIds entry'),
-  ],
-  async (req, res, next) => {
+  ];
+
+// Kept exportable for the durable job executor.  The same authoritative
+// validation/generation path serves legacy synchronous clients and queued
+// source-grounded requests, avoiding a second generation implementation.
+export const generateQuestionsController = async (req, res, next) => {
     try {
       const errors = validationResult(req);
       if (!errors.isEmpty()) {
@@ -1349,6 +1439,7 @@ router.post(
         contextSourceIds,
         libraryResourceIds,
         contextMode,
+        sourceStimulus,
         cognitiveDemandDistribution: requestedCognitiveDemandDistribution,
       } = req.body;
       // Quick Assessment is intentionally independent of academic framework
@@ -1399,12 +1490,27 @@ router.post(
 
       const isSourceGrounded = resolveGenerationStrategy({ generationMode }) === 'SOURCE_GROUNDED'
         || [CONTEXT_MODES.AUTO_CONTEXT, CONTEXT_MODES.SELECTED_CONTEXT, CONTEXT_MODES.STRICT_SOURCE].includes(String(contextMode || '').toUpperCase());
+      let sourceStimulusPlan = { enabled: false };
+      try {
+        sourceStimulusPlan = normalizeSourceStimulusPlan({ sourceStimulus, targetCount: count });
+        if (sourceStimulusPlan.enabled && !isSourceGrounded) {
+          throw new SourceStimulusPlanError('A shared source passage is available only in Source-Grounded generation.');
+        }
+      } catch (stimulusError) {
+        if (stimulusError instanceof SourceStimulusPlanError) {
+          return res.status(stimulusError.statusCode).json({ error: stimulusError.message, code: stimulusError.code });
+        }
+        throw stimulusError;
+      }
       const effectivePlanType = await resolveUserEffectivePlanType(req.user);
 
       let orchestratedContext = null;
       const normalizedContextMode = String(contextMode || CONTEXT_MODES.STANDARD).toUpperCase();
       if (normalizedContextMode !== CONTEXT_MODES.STANDARD) {
         try {
+          if (req.generationRun) {
+            await updateGenerationRunStage(req.generationRun, 'RETRIEVING_SOURCES', 'Finding relevant evidence');
+          }
           orchestratedContext = await buildGenerationContext({
             user: req.user,
             creationMode: req.body.creationMode || 'STANDARD',
@@ -1418,6 +1524,7 @@ router.post(
             contextMode: normalizedContextMode,
             creatorInstructions: instructions,
             instructions,
+            deferEvidenceRetrieval: isSourceGrounded,
           });
         } catch (contextError) {
           if (contextError instanceof InsufficientContextError) {
@@ -1431,6 +1538,8 @@ router.post(
       // ownership validation. This check is inline because it depends on
       // request-body generationMode.
       let verifiedContextSourceIds = [];
+      let sourceAuthorizationMs = 0;
+      const sourceAuthorizationStartedAt = Date.now();
       if (isSourceGrounded) {
         const capability = await resolveTenantFeature(req.user.tenantId, 'SOURCE_GROUNDED_GENERATION');
         if (!capability?.effectiveEnabled) {
@@ -1460,8 +1569,17 @@ router.post(
           ...resolvedFromLibrary.map(String),
           ...orchestratedSourceIds.map(String),
         ])];
-        if (mergedSourceIds.length > 10) {
-          return res.status(400).json({ error: 'At most 10 context sources may be selected for Source-Grounded generation.' });
+        // Platform default (sourceGroundedConfig.MAX_CONTEXT_SOURCES_PER_SET),
+        // Super-Admin-overridable per tenant — see resolveTenantMaxContextSources.
+        // A LibraryResource can bundle many files, so this can be exceeded even
+        // when the creator picked only one resource/AUTO_CONTEXT selection.
+        const tenantForSourceCap = await Tenant.findById(req.user.tenantId).select('subscription.customLimits').lean();
+        const maxContextSources = resolveTenantMaxContextSources(tenantForSourceCap);
+        if (mergedSourceIds.length > maxContextSources) {
+          return res.status(400).json({
+            error: `At most ${maxContextSources} context sources may be selected for Source-Grounded generation.`,
+            code: 'MAX_CONTEXT_SOURCES_EXCEEDED',
+          });
         }
         // The exact tenant-isolation / IDOR guard: every requested source
         // ID must belong to THIS tenant and be READY. A cross-tenant or
@@ -1492,6 +1610,7 @@ router.post(
           throw scopeError;
         }
         verifiedContextSourceIds = mergedSourceIds;
+        sourceAuthorizationMs = Date.now() - sourceAuthorizationStartedAt;
       }
 
       const normalizedDistribution = Array.isArray(questionTypeDistribution)
@@ -1510,6 +1629,13 @@ router.post(
         return res.status(400).json({
           error: 'One or more requested question types are invalid.',
         });
+      }
+      if (sourceStimulusPlan.enabled) {
+        try {
+          assertSourceStimulusResponseTypes(normalizedRequestedTypes);
+        } catch (stimulusError) {
+          return res.status(stimulusError.statusCode || 400).json({ error: stimulusError.message, code: stimulusError.code });
+        }
       }
       if (Array.isArray(questionTypeDistribution) && questionTypeDistribution.length > 0) {
         if (normalizedDistribution.length !== questionTypeDistribution.length) {
@@ -1650,25 +1776,104 @@ router.post(
         generatedAt: new Date(),
       };
 
-      // Source discovery (spec Parts 5, 6, 23): before generating, search
-      // every selected source and drop the ones that carry no relevant
-      // evidence, so an unrelated book never reaches the model or provenance.
+      // The application, rather than the model, owns the exact paper shape.
+      // Build all requested slots before a provider call, then construct one
+      // tenant-authorized EvidencePlan shared by every type family, shard and
+      // targeted retry.  READY sources are never re-downloaded, parsed,
+      // chunked or document-embedded on this path.
+      let slotPlan = null;
+      let scalableEvidence = null;
       let evidencePlanSummary = null;
-      if (isSourceGrounded && verifiedContextSourceIds.length > 1) {
+      if (isSourceGrounded && providerQuestionCount > 0) {
+        slotPlan = planQuestionSlots({
+          targetCount: providerQuestionCount,
+          questionTypes: normalizedRequestedTypes,
+          questionTypeDistribution: normalizedDistribution,
+          difficulty,
+          cognitiveTargetsByQuestionType: effectiveCognitiveDemandMapping || {},
+          sourceStimulus: sourceStimulusPlan,
+        });
+        // A continuation is constructed server-side from a prior PARTIAL
+        // run. It retains the original immutable slot identity/type/order so
+        // "Generate remaining" cannot regenerate accepted slots or quietly
+        // change the requested distribution.
+        const continuationSlots = req.generationRun?.continuation?.slots;
+        if (Array.isArray(continuationSlots) && continuationSlots.length === providerQuestionCount) {
+          slotPlan = {
+            ...slotPlan,
+            slots: continuationSlots.map((slot) => ({ ...slot })),
+          };
+        }
+        if (req.generationRun) {
+          await updateGenerationRunStage(req.generationRun, 'RETRIEVING_SOURCES', 'Building reusable source evidence plan');
+        }
         try {
-          const plan = await buildGenerationEvidencePlan({
-            tenantId,
-            contextSourceIds: verifiedContextSourceIds,
-            topic,
-            instructions: instructions || examDescription || '',
-            questionTypes: normalizedRequestedTypes,
-          });
-          if (plan.selectedContextSourceIds.length) {
-            verifiedContextSourceIds = plan.selectedContextSourceIds;
+          const inheritedPlan = req.generationRun?.evidencePlanSnapshot;
+          const inheritedSourceIds = [...new Set((inheritedPlan?.authorizedSourceIds || []).map(String))].sort();
+          const currentSourceIds = [...new Set(verifiedContextSourceIds.map(String))].sort();
+          const canTryInheritedPlan = inheritedPlan
+            && inheritedSourceIds.length === currentSourceIds.length
+            && inheritedSourceIds.every((id, index) => id === currentSourceIds[index]);
+          if (canTryInheritedPlan) {
+            const currentVersion = await sourceVersionFingerprint({ tenantId, sourceIds: verifiedContextSourceIds });
+            const materialized = currentVersion.fingerprint === inheritedPlan.sourceVersionFingerprint
+              ? await materializeEvidencePlan({ tenantId, plan: inheritedPlan })
+              : null;
+            if (materialized && !materialized.missingChunkIds.length) {
+              const bundleIdBySlotId = new Map(
+                (inheritedPlan.bundles || []).flatMap((bundle) => {
+                  const slotIds = Array.isArray(bundle?.slotIds) && bundle.slotIds.length
+                    ? bundle.slotIds
+                    : [bundle?.slotId];
+                  return slotIds.filter(Boolean).map((slotId) => [String(slotId), bundle.evidenceBundleId]);
+                })
+              );
+              // Continuation slots are rebuilt from the immutable original
+              // request. Reattach their pre-approved bundle IDs only after
+              // both the source set and the source-version fingerprint match.
+              // If either check fails, the normal planner below assigns a
+              // fresh evidence plan for exactly these missing slots.
+              slotPlan.slots = slotPlan.slots.map((slot) => ({
+                ...slot,
+                evidenceBundleId: bundleIdBySlotId.get(String(slot.slotId)) || slot.evidenceBundleId || null,
+              }));
+              scalableEvidence = {
+                plan: inheritedPlan,
+                ...materialized,
+                metrics: {
+                  cacheStatus: 'CONTINUATION_REUSE', cacheHit: true,
+                  sourceAuthorizationMs: 0, sourceDiscoveryMs: 0, queryEmbeddingMs: 0,
+                  evidencePlanningMs: 0, retrievalMs: 0, embeddingCalls: 0,
+                  retrievalCalls: 0, retrievalRefreshCount: 0,
+                },
+              };
+            }
           }
-          evidencePlanSummary = summarizeEvidencePlan(plan);
-        } catch (discoveryError) {
-          console.error('[source-grounded] evidence discovery failed (non-fatal):', discoveryError?.message);
+          if (!scalableEvidence) {
+            scalableEvidence = await getOrCreateEvidencePlan({
+              tenantId,
+              userId: req.user._id,
+              sourceIds: verifiedContextSourceIds,
+              topic,
+              instructions: instructions || examDescription || '',
+              slots: slotPlan.slots,
+              academicContext: req.body.academicContext || governedSpecification?.academicContext || {},
+              frameworkContext: governedSpecification?.specification?.framework || suppliedSpecification?.framework || {},
+            });
+          }
+          evidencePlanSummary = summarizeScalableEvidencePlan(scalableEvidence.plan);
+        } catch (evidenceError) {
+          if (normalizedContextMode === CONTEXT_MODES.STRICT_SOURCE) throw evidenceError;
+          // Preserve the existing non-strict selected/auto-context contract:
+          // an evidence service outage cannot be mislabeled as grounded
+          // output, but may produce an honestly labelled standard top-up.
+          console.error('[source-grounded] evidence planning failed; no grounded slots will be accepted:', evidenceError?.message);
+          scalableEvidence = {
+            plan: { planId: null, bundles: slotPlan.slots.map((slot) => ({ evidenceBundleId: slot.evidenceBundleId, slotId: slot.slotId, chunkIds: [] })) },
+            chunks: [],
+            chunksById: new Map(),
+            metrics: { cacheStatus: 'ERROR', cacheHit: false, sourceDiscoveryMs: 0, queryEmbeddingMs: 0, evidencePlanningMs: 0, retrievalMs: 0, embeddingCalls: 0, retrievalCalls: 0, retrievalRefreshCount: 0 },
+          };
         }
       }
 
@@ -1677,8 +1882,9 @@ router.post(
       let providerQuestions = [];
       let sourceGroundedRun = null;
       let sourceGroundedDiagnostics = null;
+      let standardGenerationMetrics = null;
       if (isSourceGrounded && providerQuestionCount > 0) {
-        sourceGroundedRun = await AIGenerationRun.create({
+        sourceGroundedRun = req.generationRun || await AIGenerationRun.create({
           tenantId,
           userId: req.user._id,
           generationMode: 'SOURCE_GROUNDED',
@@ -1688,13 +1894,20 @@ router.post(
           status: 'RUNNING',
           evidencePlanSummary: evidencePlanSummary || undefined,
         });
+        if (req.generationRun) {
+          sourceGroundedRun.attemptCount = (sourceGroundedRun.attemptCount || 0) + 1;
+          // The snapshot carries only tenant-authorized source/chunk IDs,
+          // hashes and bundle topology. It enables a later exact-slot
+          // continuation without retaining source text in the job record.
+          sourceGroundedRun.evidencePlanSnapshot = scalableEvidence?.plan || undefined;
+          await sourceGroundedRun.save();
+        }
 
         // STRICT_SOURCE keeps the original anti-fallback contract: report the
         // exact shortfall rather than supplementing with general knowledge.
-        // SELECTED_CONTEXT / AUTO_CONTEXT (the default Source-Grounded path)
-        // always fulfil the request — ground what the sources support, then
-        // top up the remainder on the same topic using the retrieved source
-        // text as reference context (Blueprint §4C).
+        // SELECTED_CONTEXT / AUTO_CONTEXT may offer clearly-labelled AI
+        // supplements, but never generic local templates or a fabricated
+        // count. Strict Source always returns only verified material.
         const isStrictSource = normalizedContextMode === CONTEXT_MODES.STRICT_SOURCE;
 
         const memoryPolicy = governedSpecification?.specification?.rules?.memory
@@ -1704,33 +1917,123 @@ router.post(
         let groundedResult = null;
         let groundedQuestions = [];
         try {
-          groundedResult = await generateWithNoveltyAndGrounding({
+          if (req.generationRun) {
+            await updateGenerationRunStage(sourceGroundedRun, 'GENERATING', 'Generating questions from retrieved evidence');
+          }
+          groundedResult = await generatePlannedSourceGroundedQuestions({
             tenantId,
             userId: req.user._id,
             generationRunId: sourceGroundedRun._id,
-            sourceIds: verifiedContextSourceIds,
             topic,
             instructions: instructions || examDescription || '',
             difficulty,
-            questionTypes: normalizedRequestedTypes,
-            questionTypeDistribution: normalizedDistribution,
-            targetCount: providerQuestionCount,
             examTitle,
-            examDescription,
+            slotPlan,
+            evidencePlan: scalableEvidence.plan,
+            chunksById: scalableEvidence.chunksById,
+            sourceIds: verifiedContextSourceIds,
+            academicContext: req.body.academicContext || governedSpecification?.academicContext || {},
+            frameworkContext: governedSpecification?.specification?.framework || suppliedSpecification?.framework || {},
             memoryPolicy,
+            allowLowSupport: normalizedContextMode !== CONTEXT_MODES.STRICT_SOURCE,
+            onStage: (stage, message) => updateGenerationRunStage(sourceGroundedRun, stage, message),
+            onVerifiedBatch: async ({ questions, verifiedCount, requestedCount }) => {
+              // Only questions that have passed deterministic/provider
+              // grounding and novelty checks become durable partial results.
+              // The browser receives no evidence text from this diagnostic
+              // payload; any required candidate passage is represented only
+              // by a ContextChunk ID and materialized on an authorized poll.
+              sourceGroundedRun.verifiedCount = verifiedCount;
+              sourceGroundedRun.partialResultPayload = {
+                questions: toDurableVerifiedPartial(questions),
+                sourceGrounded: { requestedCount, acceptedCount: verifiedCount, inProgress: true },
+              };
+              // Scale the real verified fraction into the VERIFYING_GROUNDING..
+              // CHECKING_NOVELTY band (30-90) rather than 0-99 directly — a
+              // fraction landing at, say, 50% must not make the bar itself jump
+              // from 0 to 50 with nothing in between (see STAGE_PROGRESS_FLOOR
+              // above). Math.max keeps it monotonic across retry passes.
+              const verifiedFraction = Math.min(1, verifiedCount / Math.max(1, requestedCount));
+              const scaledProgress = Math.round(
+                STAGE_PROGRESS_FLOOR.VERIFYING_GROUNDING
+                + verifiedFraction * (STAGE_PROGRESS_FLOOR.CHECKING_NOVELTY - STAGE_PROGRESS_FLOOR.VERIFYING_GROUNDING)
+              );
+              sourceGroundedRun.progress = Math.max(Number(sourceGroundedRun.progress) || 0, Math.min(89, scaledProgress));
+              sourceGroundedRun.progressStage = 'VERIFYING_GROUNDING';
+              sourceGroundedRun.progressMessage = `${verifiedCount} / ${requestedCount} verified`;
+              await sourceGroundedRun.save();
+            },
           });
           groundedQuestions = Array.isArray(groundedResult.questions) ? groundedResult.questions : [];
+          if (sourceGroundedRun) {
+            const metrics = groundedResult.metrics || {};
+            sourceGroundedRun.performance = {
+              ...(sourceGroundedRun.performance || {}),
+              sourceCount: verifiedContextSourceIds.length,
+              requestedQuestionCount: providerQuestionCount,
+              retrievedChunkCount: scalableEvidence.chunks.length,
+              evidencePlanId: scalableEvidence.plan.planId,
+              evidencePlanCacheStatus: scalableEvidence.metrics.cacheStatus,
+              evidencePlanCacheHit: scalableEvidence.metrics.cacheHit,
+              sourceAuthorizationMs,
+              sourceDiscoveryMs: scalableEvidence.metrics.sourceDiscoveryMs,
+              queryEmbeddingMs: scalableEvidence.metrics.queryEmbeddingMs,
+              evidencePlanningMs: scalableEvidence.metrics.evidencePlanningMs,
+              retrievalMs: scalableEvidence.metrics.retrievalMs,
+              // READY sources have already completed these ingestion stages;
+              // recording explicit zeroes makes a regression (reprocessing
+              // during generation) immediately visible in job diagnostics.
+              ...readySourceFastPathMetrics(),
+              ...metrics,
+              embeddingCalls: (metrics.embeddingCalls || 0) + (scalableEvidence.metrics.embeddingCalls || 0),
+              retrievalCalls: scalableEvidence.metrics.retrievalCalls || 0,
+              retrievalRefreshCount: (metrics.retrievalRefreshCount || 0) + (scalableEvidence.metrics.retrievalRefreshCount || 0),
+              generationProviderMs: metrics.providerGenerationMs || 0,
+              generationMs: metrics.providerGenerationMs || 0,
+              groundingMs: (metrics.groundingDeterministicMs || 0) + (metrics.groundingProviderMs || 0),
+              embeddingMs: metrics.embeddingMs || 0,
+              vectorSearchMs: scalableEvidence.metrics.retrievalMs || 0,
+              llmMs: metrics.providerGenerationMs || 0,
+              validationMs: (metrics.groundingDeterministicMs || 0) + (metrics.groundingProviderMs || 0),
+              deduplicationMs: metrics.noveltyMs || 0,
+            };
+            await sourceGroundedRun.save();
+          }
         } catch (groundedError) {
+          const failureClass = classifyGenerationError(groundedError);
+          // A TECHNICAL failure (invalid provider request / malformed strict
+          // schema / provider misconfigured) is a code/config bug, not an
+          // evidence gap. It must fail the run in EVERY source mode — never
+          // "supplement from topic", which would only spend provider credits
+          // to hide a programmer error — and it charges zero question quota.
+          if (failureClass === GENERATION_FAILURE_CLASS.TECHNICAL) {
+            sourceGroundedRun.status = 'FAILED';
+            sourceGroundedRun.errorMessage = groundedError?.message || 'Source-grounded generation failed.';
+            sourceGroundedRun.errorCode = groundedError?.code
+              || generationErrorCodeFor(GENERATION_FAILURE_CLASS.TECHNICAL, groundedError);
+            sourceGroundedRun.generatedCandidateCount = 0;
+            sourceGroundedRun.completedAt = new Date();
+            await sourceGroundedRun.save();
+            const technicalError = new Error(
+              'Question generation could not start because the AI generation service is misconfigured. No question quota was charged.',
+            );
+            technicalError.statusCode = 503;
+            technicalError.code = sourceGroundedRun.errorCode;
+            technicalError.classification = GENERATION_FAILURE_CLASS.TECHNICAL;
+            throw technicalError;
+          }
           if (isStrictSource) {
             sourceGroundedRun.status = 'FAILED';
             sourceGroundedRun.errorMessage = groundedError?.message || 'Source-grounded generation failed.';
+            sourceGroundedRun.errorCode = generationErrorCodeFor(failureClass, groundedError);
             sourceGroundedRun.completedAt = new Date();
             await sourceGroundedRun.save();
             throw groundedError;
           }
-          // Non-strict: a grounded-pass failure is not fatal — fall through to
-          // the topic top-up below so the request is still fulfilled.
-          console.error('[source-grounded] grounded pass failed; supplementing from topic:', groundedError?.message);
+          // Non-strict + a genuine source/evidence insufficiency (or a
+          // transient blip): fall through to the honestly-labelled topic
+          // top-up below so the request is still fulfilled.
+          console.error('[source-grounded] grounded pass fell short (%s); supplementing from topic:', failureClass, groundedError?.message);
           groundedResult = null;
           groundedQuestions = [];
         }
@@ -1738,43 +2041,42 @@ router.post(
         if (isStrictSource) {
           providerQuestions = groundedQuestions;
           sourceGroundedDiagnostics = {
-            insufficientSourceMaterial: groundedResult.insufficientSourceMaterial,
-            insufficientReason: groundedResult.insufficientReason,
-            dominantRejectionReason: groundedResult.dominantRejectionReason,
+            insufficientSourceMaterial: groundedResult.acceptedCount < providerQuestionCount,
+            insufficientReason: groundedResult.acceptedCount < providerQuestionCount ? 'SOURCE_GROUNDED_SLOT_SHORTFALL' : null,
+            dominantRejectionReason: Object.entries(groundedResult.rejectionReasons || {})
+              .sort((left, right) => right[1] - left[1])[0]?.[0] || null,
             requestedCount: providerQuestionCount,
             acceptedCount: groundedResult.acceptedCount,
             rejectedCount: groundedResult.rejectedCount,
             rejectionReasons: groundedResult.rejectionReasons,
-            attempts: groundedResult.attempts,
+            attempts: groundedResult.metrics?.retryCount || 0,
+            failureCategoryCounts: groundedResult.failureCategoryCounts || {},
             requestedDistribution: groundedResult.requestedDistribution,
             generatedDistribution: groundedResult.generatedDistribution,
-            missingDistribution: groundedResult.missingDistribution,
+            fulfilledDistribution: groundedResult.fulfilledDistribution || groundedResult.generatedDistribution,
+            missingDistribution: groundedResult.missingDistribution || {},
+            missingSlotIds: groundedResult.missingSlotIds,
+            failedSlots: (groundedResult.metrics?.slotDiagnostics || [])
+              .filter((slot) => slot.finalResult === 'FAILED')
+              .map(({ slotId, questionType, difficulty, failureCategory, finalReason }) => ({
+                slotId, questionType, difficulty, failureCategory, finalReason,
+              })),
           };
           sourceGroundedRun.acceptedCount = groundedResult.acceptedCount;
           sourceGroundedRun.rejectedCount = groundedResult.rejectedCount;
           sourceGroundedRun.rejectionReasons = groundedResult.rejectionReasons;
-          sourceGroundedRun.insufficientSourceMaterial = groundedResult.insufficientSourceMaterial;
+          sourceGroundedRun.insufficientSourceMaterial = groundedResult.acceptedCount < providerQuestionCount;
           sourceGroundedRun.status =
             groundedResult.acceptedCount >= providerQuestionCount
               ? 'COMPLETED'
               : groundedResult.acceptedCount > 0
-                ? 'PARTIAL'
+                ? QUESTION_GENERATION_RUN_STATUS.PARTIAL_SUCCESS
                 : 'FAILED';
           sourceGroundedRun.completedAt = new Date();
           await sourceGroundedRun.save();
 
-          if (groundedResult.missingDistribution.length > 0) {
-            throw new QuestionDistributionError({
-              requested: groundedResult.requestedDistribution,
-              generated: groundedResult.generatedDistribution,
-              missing: groundedResult.missingDistribution.map((item) => ({
-                type: item.type,
-                expected: groundedResult.requestedDistribution[item.type] || 0,
-                actual: groundedResult.generatedDistribution[item.type] || 0,
-                count: item.count,
-              })),
-            });
-          }
+          // A Strict Source shortfall is an honest successful partial result,
+          // not a trigger for standard generation or a distribution rewrite.
         } else {
           const { shortfallDistribution, shortfallCount } = computeShortfallDistribution({
             requestedDistribution: normalizedDistribution,
@@ -1784,32 +2086,17 @@ router.post(
           });
 
           let supplementQuestions = [];
-          if (shortfallCount > 0) {
-            // Reference context so the top-up still "checks the attached
-            // file": the token-budgeted chunks the orchestrator already
-            // retrieved, else a direct sample of this source's chunks.
-            let referenceText = (orchestratedContext?.retrievedChunks || [])
+          if (shortfallCount > 0 && canGenerateAiSupplement(normalizedContextMode)) {
+            // Reuse the immutable EvidencePlan; a shortfall never causes a
+            // second broad source query or a reread of the selected document.
+            let referenceText = (scalableEvidence?.chunks || [])
               .map((chunk) => String(chunk?.text || '').trim())
               .filter(Boolean)
               .join('\n\n');
-            if (!referenceText && verifiedContextSourceIds.length) {
-              const sampleChunks = await ContextChunk.find({
-                tenantId,
-                sourceId: { $in: verifiedContextSourceIds },
-              })
-                .select('text')
-                .sort({ sourceId: 1, chunkIndex: 1 })
-                .limit(sourceGroundedConfig.RETRIEVAL_TOP_K || 12)
-                .lean();
-              referenceText = sampleChunks
-                .map((chunk) => String(chunk?.text || '').trim())
-                .filter(Boolean)
-                .join('\n\n');
-            }
 
-            supplementQuestions = await generateQuestions({
+            const supplementResult = await generateStandardQuestionsInShards({
+              targetCount: shortfallCount,
               topic,
-              count: shortfallCount,
               difficulty,
               questionTypes: shortfallDistribution.length
                 ? shortfallDistribution.map((item) => item.type)
@@ -1827,13 +2114,18 @@ router.post(
               tenantId,
               userId: req.user?._id || null,
               metadata: aiMetadata,
-              // Resilient by design: the shortfall distribution still steers
-              // the provider toward the right types/count, but a provider or
-              // distribution failure degrades to the deterministic local
-              // filler rather than throwing — the request must always be
-              // fulfilled for SELECTED_CONTEXT / AUTO_CONTEXT (Blueprint §4C).
-              requireProviderExactDistribution: false,
+              // Tag the supplement's provider calls with this run so their
+              // tokens roll up to run telemetry and their usage rows are
+              // excluded from the legacy usage-derived quota term — the
+              // authoritative charge is the final delivered count on the run.
+              generationRunId: sourceGroundedRun?._id || null,
+              generationSubOperation: 'TOPIC_SUPPLEMENT',
+              // Never enter aiService's local fallback templates here. If a
+              // provider cannot return a sound supplement, the final payload
+              // reports a shortfall rather than inventing an essay/story or
+              // synthetic Scenario block from the broad topic.
             });
+            supplementQuestions = supplementResult.questions;
           }
 
           providerQuestions = [...groundedQuestions, ...(Array.isArray(supplementQuestions) ? supplementQuestions : [])];
@@ -1847,10 +2139,18 @@ router.post(
             acceptedCount: deliveredCount,
             groundedCount: groundedQuestions.length,
             supplementedCount: Array.isArray(supplementQuestions) ? supplementQuestions.length : 0,
-            attempts: groundedResult?.attempts || 0,
+            attempts: groundedResult?.metrics?.retryCount || 0,
             requestedDistribution: groundedResult?.requestedDistribution || {},
             generatedDistribution: groundedResult?.generatedDistribution || {},
+            fulfilledDistribution: groundedResult?.fulfilledDistribution || groundedResult?.generatedDistribution || {},
+            missingDistribution: groundedResult?.missingDistribution || {},
             rejectionReasons: groundedResult?.rejectionReasons || {},
+            failureCategoryCounts: groundedResult?.failureCategoryCounts || {},
+            failedSlots: (groundedResult?.metrics?.slotDiagnostics || [])
+              .filter((slot) => slot.finalResult === 'FAILED')
+              .map(({ slotId, questionType, difficulty, failureCategory, finalReason }) => ({
+                slotId, questionType, difficulty, failureCategory, finalReason,
+              })),
           };
           sourceGroundedRun.acceptedCount = groundedQuestions.length;
           sourceGroundedRun.supplementedCount = Array.isArray(supplementQuestions) ? supplementQuestions.length : 0;
@@ -1860,18 +2160,18 @@ router.post(
           sourceGroundedRun.status = deliveredCount >= providerQuestionCount
             ? 'COMPLETED'
             : deliveredCount > 0
-              ? 'PARTIAL'
+              ? QUESTION_GENERATION_RUN_STATUS.PARTIAL_SUCCESS
               : 'FAILED';
           sourceGroundedRun.completedAt = new Date();
           await sourceGroundedRun.save();
         }
       } else if (providerQuestionCount > 0) {
-        providerQuestions = await generateQuestions({
+        const standardResult = await generateStandardQuestionsInShards({
+          targetCount: providerQuestionCount,
           topic,
-          count: providerQuestionCount,
           difficulty,
           questionTypes: normalizedRequestedTypes,
-          questionTypeDistribution: normalizedDistribution.length ? normalizedDistribution : undefined,
+          questionTypeDistribution: normalizedDistribution,
           questionSorting,
           questionSortPattern: Array.isArray(questionSortPattern) ? questionSortPattern : undefined,
           duration,
@@ -1893,8 +2193,81 @@ router.post(
           tenantId,
           userId: req.user?._id || null,
           metadata: aiMetadata,
-          requireProviderExactDistribution: true,
+          // Durable standard run: attribute provider calls to it so the
+          // authoritative per-run charge is not doubled by the legacy
+          // usage-derived term.
+          generationRunId: req.generationRun?._id || null,
+          generationSubOperation: req.generationRun ? 'STANDARD_GENERATION' : null,
         });
+        providerQuestions = standardResult.questions;
+        standardGenerationMetrics = standardResult.metrics;
+        if (req.generationRun) {
+          req.generationRun.performance = {
+            ...(req.generationRun.performance || {}),
+            ...standardGenerationMetrics,
+            requestedQuestionCount: providerQuestionCount,
+          };
+          await req.generationRun.save();
+        }
+      }
+
+      if (sourceGroundedRun && req.generationRun) {
+        await updateGenerationRunStage(sourceGroundedRun, 'VALIDATING', 'Finalizing verified questions');
+      }
+
+      // Final payload gate: generation/retry/top-up paths converge here.
+      // It blocks exact and near same-batch duplicates, generic pedagogical
+      // filler, and makes AI supplements pass the same history/novelty
+      // checks that grounded candidates already reserved. It deliberately
+      // returns a shortfall instead of adding another fallback template.
+      if (isSourceGrounded) {
+        const finalSourceQuality = await applyFinalGenerationQualityGate({
+          tenantId,
+          userId: req.user?._id || null,
+          generationRunId: sourceGroundedRun?._id || null,
+          questions: providerQuestions,
+          topic,
+          difficulty,
+          memoryPolicy: governedSpecification?.specification?.rules?.memory
+            ? mapFrameworkMemoryPolicy(governedSpecification.specification.rules.memory)
+            : null,
+        });
+        providerQuestions = finalSourceQuality.questions;
+        const finalByType = providerQuestions.reduce((counts, question) => {
+          const type = normalizeAiQuestionType(question?.questionType);
+          if (type) counts[type] = (counts[type] || 0) + 1;
+          return counts;
+        }, {});
+        const { shortfallDistribution: finalMissingDistribution } = computeShortfallDistribution({
+          requestedDistribution: normalizedDistribution,
+          requestedCount: providerQuestionCount,
+          generatedByType: finalByType,
+          fallbackTypes: normalizedRequestedTypes,
+        });
+        sourceGroundedDiagnostics = {
+          ...(sourceGroundedDiagnostics || {}),
+          acceptedCount: providerQuestions.length,
+          fulfilled: providerQuestions.length >= providerQuestionCount,
+          generatedDistribution: finalByType,
+          missingDistribution: finalMissingDistribution,
+          finalQualityRejections: finalSourceQuality.rejectionReasons,
+        };
+        if (sourceGroundedRun) {
+          const groundedFinalCount = providerQuestions.filter((question) =>
+            Array.isArray(question?.provenance?.chunkIds) && question.provenance.chunkIds.length > 0
+          ).length;
+          sourceGroundedRun.acceptedCount = groundedFinalCount;
+          sourceGroundedRun.supplementedCount = providerQuestions.length - groundedFinalCount;
+          sourceGroundedRun.rejectionReasons = {
+            ...(sourceGroundedRun.rejectionReasons || {}),
+            ...finalSourceQuality.rejectionReasons,
+          };
+          sourceGroundedRun.status = providerQuestions.length >= providerQuestionCount
+            ? 'COMPLETED'
+            : providerQuestions.length ? QUESTION_GENERATION_RUN_STATUS.PARTIAL_SUCCESS : 'FAILED';
+          sourceGroundedRun.completedAt = new Date();
+          await sourceGroundedRun.save();
+        }
       }
 
       // --- Source-Verified provenance freeze (spec Parts 1, 2, 10) ----------
@@ -1923,9 +2296,16 @@ router.post(
             }
             const chunkUsage = new Map();
             (cited.conceptChunkIds || chunkIds).forEach((id) =>
-              chunkUsage.set(String(id), [...(chunkUsage.get(String(id)) || []), 'QUESTION_CONCEPT']));
+              chunkUsage.set(String(id), [
+                ...(chunkUsage.get(String(id)) || []),
+                q.groundingMode === 'CONTEXT_DERIVED' || q.groundingMode === 'LOW_SUPPORT'
+                  ? 'SCENARIO_CONTEXT'
+                  : 'QUESTION_CONCEPT',
+              ]));
             (cited.answerChunkIds || []).forEach((id) =>
               chunkUsage.set(String(id), [...(chunkUsage.get(String(id)) || []), 'ANSWER_SUPPORT']));
+            (cited.stimulusChunkIds || []).forEach((id) =>
+              chunkUsage.set(String(id), [...(chunkUsage.get(String(id)) || []), 'PASSAGE_STIMULUS']));
             // eslint-disable-next-line no-await-in-loop
             const sourceReferences = await buildFrozenSourceReferences({ tenantId, chunkIds, chunkUsage });
             q.provenance = buildQuestionProvenance({
@@ -1940,6 +2320,9 @@ router.post(
               generationRunId: sourceGroundedRun?._id || null,
               generationOperationId: 'CONTENT_GROUNDED_QUESTION_GENERATION',
               groundingVerdict: q.groundingVerdict || (sourceReferences.length ? 'SUPPORTED' : 'UNSUPPORTED'),
+              groundingMode: q.groundingMode,
+              groundingConfidence: q.groundingConfidence,
+              groundingBand: q.groundingBand,
               sourceReferences,
               noveltySignatures: q.provenance?.noveltySignatures,
               generatedAt: new Date(),
@@ -1947,6 +2330,9 @@ router.post(
             grounded.push(q);
             delete q.citedEvidence;
             delete q.groundingVerdict;
+            delete q.groundingMode;
+            delete q.groundingConfidence;
+            delete q.groundingBand;
           }
           // Real per-resource question counts, computed from the frozen refs
           // (never a "pretty distribution that did not happen" — spec Part 24).
@@ -1997,12 +2383,122 @@ router.post(
       // (none of the prompts above even ask the model for cognitiveDemand
       // directly, only bloomLevel). A question with no bloomLevel keeps
       // cognitiveDemand: null rather than a guessed value.
-      const questions = qualityGate.accepted
+      let questions = qualityGate.accepted
         .map((question, index) => ({
           ...question,
           order: index + 1,
           cognitiveDemand: deriveCognitiveDemandFromBloom(question.bloomLevel, effectiveCognitiveDemandMapping),
         }));
+
+      // The final policy gate can still reject a candidate that had passed
+      // generation-time grounding/novelty. Map every final source question to
+      // its immutable original slot (including a non-strict supplement that
+      // validly fills a missing type) before calculating a terminal result.
+      // This makes partial delivery/retry exact in every source mode; it never
+      // grants the browser authority to choose slots or regenerate accepted
+      // questions.
+      if (isSourceGrounded && slotPlan) {
+        const slotsById = new Map(slotPlan.slots.map((slot) => [String(slot.slotId), slot]));
+        const deliveredSlotIds = new Set();
+        for (const question of questions) {
+          const existingSlotId = String(question?.__sourceGenerationSlotId || '');
+          if (slotsById.has(existingSlotId) && !deliveredSlotIds.has(existingSlotId)) {
+            deliveredSlotIds.add(existingSlotId);
+            continue;
+          }
+          // Supplements do not arrive with a source slot ID. Bind one only to
+          // an unfilled original slot of the same canonical type, in original
+          // order. A mismatched supplement cannot mask a type shortfall.
+          const type = normalizeAiQuestionType(question?.questionType);
+          const matchingSlot = slotPlan.slots.find((slot) =>
+            !deliveredSlotIds.has(String(slot.slotId))
+            && normalizeAiQuestionType(slot.questionType) === type
+          );
+          if (matchingSlot) {
+            question.__sourceGenerationSlotId = matchingSlot.slotId;
+            deliveredSlotIds.add(String(matchingSlot.slotId));
+          }
+        }
+        const finalMissingSlots = slotPlan.slots.filter((slot) => !deliveredSlotIds.has(String(slot.slotId)));
+        const finalMissingSlotIds = finalMissingSlots.map((slot) => slot.slotId);
+        const fulfilledDistribution = questions.reduce((counts, question) => {
+          const type = normalizeAiQuestionType(question?.questionType);
+          if (type) counts[type] = (counts[type] || 0) + 1;
+          return counts;
+        }, {});
+        const { shortfallDistribution: finalMissingDistribution } = computeShortfallDistribution({
+          requestedDistribution: normalizedDistribution,
+          requestedCount: providerQuestionCount,
+          generatedByType: fulfilledDistribution,
+          fallbackTypes: normalizedRequestedTypes,
+        });
+        const priorFailuresBySlot = new Map((sourceGroundedDiagnostics?.failedSlots || [])
+          .map((slot) => [String(slot?.slotId || ''), slot]));
+        sourceGroundedDiagnostics = {
+          ...(sourceGroundedDiagnostics || {}),
+          acceptedCount: questions.length,
+          fulfilled: finalMissingSlotIds.length === 0,
+          fulfilledDistribution,
+          generatedDistribution: fulfilledDistribution,
+          missingDistribution: finalMissingDistribution,
+          missingSlotIds: finalMissingSlotIds,
+          failedSlots: finalMissingSlots.map((slot) => ({
+            slotId: slot.slotId,
+            questionType: slot.questionType,
+            difficulty: slot.difficulty,
+            failureCategory: priorFailuresBySlot.get(String(slot.slotId))?.failureCategory || 'UNKNOWN',
+            finalReason: priorFailuresBySlot.get(String(slot.slotId))?.finalReason || 'FINAL_QUALITY_OR_DELIVERY_SHORTFALL',
+          })),
+          finalQualityRejections: {
+            ...(sourceGroundedDiagnostics?.finalQualityRejections || {}),
+            ...(qualityGate.rejected || []).reduce((counts, item) => ({
+              ...counts,
+              [item?.reason || 'QUALITY_GATE_REJECTED']: (counts[item?.reason || 'QUALITY_GATE_REJECTED'] || 0) + 1,
+            }), {}),
+          },
+        };
+        if (sourceGroundedRun) {
+          sourceGroundedRun.acceptedCount = questions.length;
+          sourceGroundedRun.rejectedCount = Math.max(
+            Number(sourceGroundedRun.rejectedCount) || 0,
+            slotPlan.slots.length - questions.length,
+          );
+          sourceGroundedRun.status = finalMissingSlotIds.length === 0
+            ? 'COMPLETED'
+            : questions.length > 0 ? QUESTION_GENERATION_RUN_STATUS.PARTIAL_SUCCESS : 'FAILED';
+          sourceGroundedRun.completedAt = new Date();
+          await sourceGroundedRun.save();
+        }
+      }
+      questions = questions.map(({ __sourceGenerationSlotId, ...question }) => ({
+        ...question,
+        // Safe public identity for progressive UI merging and exact retry
+        // diagnostics. It is a request-local ordinal, never a source/chunk ID.
+        ...(__sourceGenerationSlotId ? { generationSlotId: __sourceGenerationSlotId } : {}),
+      }));
+      const linkedRunId = req.generationRun?._id || sourceGroundedRun?._id || null;
+      const linkedUsageIds = getRequestContext()?.aiUsageEventIds || [];
+      if (linkedRunId || linkedUsageIds.length) {
+        questions = questions.map((question) => ({
+          ...question,
+          provenance: {
+            ...(question?.provenance || {}),
+            ...(linkedRunId ? { generationRunId: linkedRunId } : {}),
+            ...(linkedUsageIds.length ? { aiUsageEventIds: linkedUsageIds } : {}),
+          },
+        }));
+      }
+
+      // Recompute from the final accepted payload, not the pre-quality-gate
+      // candidate pool. These are the exact questions the creator reviews
+      // and later persists, so the coverage summary cannot over-report.
+      if (isSourceGrounded) {
+        sourceCoverage = buildDeliveredSourceCoverage({
+          questions,
+          evidencePlanSummary,
+          selectedSourceCount: verifiedContextSourceIds.length,
+        });
+      }
 
       // Requested-vs-generated distribution diagnostics: compares the exact
       // per-type counts the caller asked for against what actually came
@@ -2021,6 +2517,26 @@ router.post(
         mapping: effectiveCognitiveDemandMapping,
       });
 
+      // Direct (non-durable) source-grounded call: the durable job handler is
+      // the quota-commit point for queued runs, but a direct call has no job,
+      // so commit here from the final gated payload. Idempotent — a later
+      // commit for the same run is a no-op.
+      if (sourceGroundedRun && !req.generationRun) {
+        sourceGroundedRun.acceptedCount = Array.isArray(questions) ? questions.length : (sourceGroundedRun.acceptedCount || 0);
+        if (!sourceGroundedRun.status || sourceGroundedRun.status === 'RUNNING') {
+          sourceGroundedRun.status = sourceGroundedRun.acceptedCount >= providerQuestionCount
+            ? 'COMPLETED'
+            : sourceGroundedRun.acceptedCount > 0 ? QUESTION_GENERATION_RUN_STATUS.PARTIAL_SUCCESS : 'FAILED';
+        }
+        try {
+          await applyRunProviderTelemetry(sourceGroundedRun);
+          await sourceGroundedRun.save();
+          await commitRunQuota(sourceGroundedRun, { classification: null });
+        } catch (accountingError) {
+          console.warn('[source-grounded] direct-path accounting failed:', accountingError?.message || accountingError);
+        }
+      }
+
       res.json({
         questions,
         metadata: aiMetadata, // Return metadata for frontend to store with exam
@@ -2030,6 +2546,7 @@ router.post(
         validationStatus: distributionDiagnostics.validationStatus,
         cognitiveDemandDiagnostics,
         qualityGate: { acceptedCount: questions.length, rejected: qualityGate.rejected },
+        ...(standardGenerationMetrics ? { generationPerformance: standardGenerationMetrics } : {}),
         ...(governedSpecification ? { resolvedSpecification: governedSpecification } : {}),
         ...(sourceGroundedDiagnostics ? { sourceGrounded: sourceGroundedDiagnostics } : {}),
         ...(sourceCoverage ? { sourceCoverage } : {}),
@@ -2037,7 +2554,399 @@ router.post(
     } catch (error) {
       next(error);
     }
+  };
+
+const isSourceGroundedJobRequest = (body = {}) =>
+  String(body.generationMode || '').toUpperCase() === 'SOURCE_GROUNDED'
+  || [CONTEXT_MODES.AUTO_CONTEXT, CONTEXT_MODES.SELECTED_CONTEXT, CONTEXT_MODES.STRICT_SOURCE]
+    .includes(String(body.contextMode || '').toUpperCase());
+
+router.post(
+  '/source-sufficiency-preflight',
+  aiRateLimiter,
+  requireAuth,
+  requireTenant,
+  requireRole('EXAM_CREATOR', 'TENANT_ADMIN'),
+  generationValidationRules,
+  async (req, res, next) => {
+    try {
+      const errors = validationResult(req);
+      if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
+      if (!isSourceGroundedJobRequest(req.body)) {
+        return res.status(400).json({ error: 'Source sufficiency is available only for source-grounded generation.' });
+      }
+      const capability = await resolveTenantFeature(req.user.tenantId, 'SOURCE_GROUNDED_GENERATION');
+      if (!capability?.effectiveEnabled) {
+        return res.status(403).json({ error: 'Source-Grounded AI generation is not enabled for this tenant.' });
+      }
+      const preflight = await runSourceSufficiencyPreflight({ user: req.user, payload: req.body });
+      return res.json({ preflight });
+    } catch (error) {
+      if (error instanceof ContentLibraryError) return res.status(error.status).json({ error: error.message, code: error.code });
+      if (error instanceof InsufficientContextError) return res.status(400).json({ error: error.message, code: error.code });
+      if (error instanceof SourceStimulusPlanError) return res.status(error.statusCode).json({ error: error.message, code: error.code });
+      return next(error);
+    }
   }
+);
+
+router.get(
+  '/content-intelligence-diagnostics',
+  requireAuth,
+  requireTenant,
+  requireRole('TENANT_ADMIN'),
+  [query('days').optional().isInt({ min: 1, max: 90 })],
+  async (req, res, next) => {
+    try {
+      const errors = validationResult(req);
+      if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
+      const diagnostics = await getContentIntelligenceDiagnostics({
+        tenantId: req.user.tenantId,
+        days: req.query.days,
+      });
+      return res.json({ diagnostics });
+    } catch (error) {
+      return next(error);
+    }
+  }
+);
+
+const canReadGenerationRun = (user, run) => {
+  const roles = Array.isArray(user?.roles) ? user.roles : [user?.role];
+  return String(run.userId) === String(user?._id)
+    || roles.map((role) => String(role || '').toUpperCase()).includes('TENANT_ADMIN');
+};
+
+// Partial source-grounded results retain a ContextChunk reference, never a
+// duplicate authoritative passage. The GET route materializes that exact
+// passage under the same tenant filter only for a creator who can read the
+// run. Redis holds neither passage nor generated content.
+const toDurableVerifiedPartial = (questions = []) => questions.map((question) => {
+  const {
+    passage,
+    citedEvidence,
+    retrievedChunksForValidation,
+    __sourceGenerationSlotId,
+    ...safeQuestion
+  } = question || {};
+  return {
+    ...safeQuestion,
+    generationSlotId: __sourceGenerationSlotId || null,
+    _partialStimulusChunkId: citedEvidence?.stimulusChunkIds?.[0] || null,
+  };
+});
+
+const materializeVerifiedPartial = async ({ tenantId, payload }) => {
+  if (!payload || !Array.isArray(payload.questions)) return payload || null;
+  const stimulusChunkIds = [...new Set(payload.questions
+    .map((question) => question?._partialStimulusChunkId)
+    .filter(Boolean)
+    .map(String))];
+  const chunks = stimulusChunkIds.length
+    ? await ContextChunk.find({ tenantId, _id: { $in: stimulusChunkIds } }).select('_id text').lean()
+    : [];
+  const textByChunkId = new Map(chunks.map((chunk) => [String(chunk._id), String(chunk.text || '')]));
+  return {
+    ...payload,
+    questions: payload.questions.map((question) => {
+      const { _partialStimulusChunkId, ...safeQuestion } = question || {};
+      const rawPassage = _partialStimulusChunkId ? textByChunkId.get(String(_partialStimulusChunkId)) : '';
+      const passage = safeQuestion?.stimulusType === 'PASSAGE'
+        ? cleanSourceStimulusText(rawPassage)
+        : rawPassage;
+      return { ...safeQuestion, ...(passage ? { passage } : {}) };
+    }),
+  };
+};
+
+// A fixed floor per pipeline phase — not a fabricated per-item completion
+// estimate, just "this genuine phase of the pipeline has been entered".
+// Without this, `progress` sat at 0 through PREPARING_CONTEXT /
+// RETRIEVING_SOURCES / GENERATING (often the majority of wall-clock time —
+// preflight + the first provider shard) and then leapt straight to whatever
+// the first onVerifiedBatch fraction happened to be (e.g. straight to 50% on
+// "4/8 verified"), which read as fake/broken rather than real-time. These
+// floors let the bar move during that same span while remaining strictly
+// honest: every floor corresponds to a phase transition that has actually
+// happened, and progress is only ever raised (see Math.max below), never
+// invented ahead of real state.
+const STAGE_PROGRESS_FLOOR = {
+  QUEUED: 0,
+  PREPARING_CONTEXT: 4,
+  RETRIEVING_SOURCES: 12,
+  GENERATING: 22,
+  VERIFYING_GROUNDING: 30,
+  CHECKING_NOVELTY: 90,
+  VALIDATING: 94,
+  SAVING: 96,
+  COMPLETED: 100,
+  PARTIAL: 100,
+  PARTIAL_SUCCESS: 100,
+  FAILED: 100,
+};
+
+// `progress` is monotonic and only ever advances via a truthful measurement:
+// either a named-phase floor above, or the real verified-count / requested-
+// count fraction set by the onVerifiedBatch callback below. A retry pass
+// re-entering an earlier stage (GENERATING -> VERIFYING_GROUNDING ->
+// CHECKING_NOVELTY again) must not throw away an already-known percentage —
+// that previously made the creator's progress bar visibly jump backward to
+// 0% mid-run even though real, verified progress already existed.
+const updateGenerationRunStage = async (run, stage, message) => {
+  if (!run || run.status === stage) return;
+  run.status = stage;
+  run.progressStage = stage;
+  run.progressMessage = message;
+  const floor = STAGE_PROGRESS_FLOOR[stage];
+  if (Number.isFinite(floor)) {
+    run.progress = stage === 'COMPLETED' || isPartialSuccessStatus(stage) || stage === 'FAILED'
+      ? floor
+      : Math.max(Number(run.progress) || 0, floor);
+  }
+  await run.save();
+};
+
+const enqueueQuestionGenerationRun = async ({ user, body, continuation = null }) => {
+  // Do not persist a legacy whole-document prompt in a source job. It is
+  // re-authorized and retrieved by IDs at execution time; BullMQ receives
+  // only this run/user identity.
+  const requestPayload = { ...body };
+  if (isSourceGroundedJobRequest(body)) delete requestPayload.uploadedContent;
+  delete requestPayload.continuationParentRunId;
+  const requestHash = buildGenerationRequestHash({
+    tenantId: user.tenantId,
+    userId: user._id,
+    body: requestPayload,
+  });
+  const existing = await AIGenerationRun.findOne({
+    tenantId: user.tenantId,
+    activeRequestHash: requestHash,
+  }).lean();
+  if (existing) return { jobId: existing.jobId || String(existing._id), runId: existing._id, status: existing.status, reused: true };
+
+  const outstandingForTenant = await AIGenerationRun.countDocuments({
+    tenantId: user.tenantId,
+    status: { $in: ACTIVE_QUESTION_GENERATION_STATUSES },
+  });
+  const queuePriority = questionGenerationQueuePriority(outstandingForTenant);
+  let run;
+  try {
+    run = await AIGenerationRun.create({
+      tenantId: user.tenantId,
+      userId: user._id,
+      generationMode: isSourceGroundedJobRequest(body) ? 'SOURCE_GROUNDED' : 'STANDARD',
+      requestedCount: Number(body.count),
+      requestHash,
+      activeRequestHash: requestHash,
+      requestPayload,
+      evidencePlanSnapshot: continuation?.evidencePlanSnapshot || undefined,
+      continuation: continuation || undefined,
+      status: 'QUEUED',
+      progress: 0,
+      progressStage: 'QUEUED',
+      progressMessage: 'Question generation is queued',
+      queuePriority,
+    });
+  } catch (error) {
+    if (error?.code !== 11000) throw error;
+    const active = await AIGenerationRun.findOne({ tenantId: user.tenantId, activeRequestHash: requestHash }).lean();
+    if (!active) throw error;
+    return { jobId: active.jobId || String(active._id), runId: active._id, status: active.status, reused: true };
+  }
+
+  try {
+    const queued = await dispatchJob({
+      jobType: JOB_TYPES.QUESTION_GENERATION,
+      tenantId: user.tenantId,
+      correlationId: String(run._id),
+      payload: { generationRunId: String(run._id), userId: String(user._id) },
+      priority: queuePriority,
+    });
+    run.jobId = queued.jobId;
+    run.progressMessage = queued.status === 'QUEUED' ? 'Waiting for an available worker' : 'Preparing generation';
+    await run.save();
+    return { jobId: queued.jobId, runId: run._id, status: run.status, reused: false };
+  } catch (queueError) {
+    await AIGenerationRun.deleteOne({ _id: run._id, tenantId: user.tenantId });
+    const error = new Error('Question-generation queue is unavailable. Please try again shortly.');
+    error.statusCode = 503;
+    error.code = 'QUESTION_GENERATION_QUEUE_UNAVAILABLE';
+    throw error;
+  }
+};
+
+// Interactive generation is deliberately asynchronous for both ordinary and
+// source-grounded papers. The legacy /generate-questions endpoint stays for
+// backward compatibility, while the creator uses this durable run so a
+// 25-50-question paper never depends on one browser/proxy HTTP connection.
+router.post(
+  '/question-generation-jobs',
+  aiRateLimiter,
+  requireAuth,
+  requireTenant,
+  requireRole('EXAM_CREATOR', 'TENANT_ADMIN'),
+  generationValidationRules,
+  async (req, res, next) => {
+    try {
+      const errors = validationResult(req);
+      if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
+      const queued = await enqueueQuestionGenerationRun({ user: req.user, body: req.body });
+      return res.status(202).json(queued);
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
+// A partial Strict Source job can continue from its original immutable slot
+// plan. The browser supplies only the parent run ID; requested slots,
+// accepted-question memory and reusable evidence IDs are derived on the
+// server under the same tenant and creator/admin access check.
+router.post(
+  '/question-generation-jobs/:runId/generate-remaining',
+  aiRateLimiter,
+  requireAuth,
+  requireTenant,
+  requireRole('EXAM_CREATOR', 'TENANT_ADMIN'),
+  async (req, res, next) => {
+    try {
+      const parent = await AIGenerationRun.findOne({
+        _id: req.params.runId,
+        tenantId: req.user.tenantId,
+        generationMode: 'SOURCE_GROUNDED',
+      }).select('+requestPayload +resultPayload +evidencePlanSnapshot +continuation').lean();
+      if (!parent || !canReadGenerationRun(req.user, parent)) {
+        return res.status(404).json({ error: 'Generation job not found.' });
+      }
+      if (!isPartialSuccessStatus(parent.status)) {
+        return res.status(409).json({
+          error: 'Only a completed partial source-grounded run can generate its remaining questions.',
+          code: 'GENERATION_NOT_PARTIAL',
+        });
+      }
+
+      const original = parent.requestPayload || {};
+      const missingSlotIds = [...new Set(
+        (parent.resultPayload?.sourceGrounded?.missingSlotIds || []).map(String).filter(Boolean)
+      )];
+      if (!missingSlotIds.length) {
+        return res.status(409).json({
+          error: 'This partial result does not retain a safe missing-slot plan. Review the delivered questions and start a new targeted request instead.',
+          code: 'MISSING_SLOT_PLAN_UNAVAILABLE',
+        });
+      }
+
+      // A continuation's request count is deliberately just its prior
+      // shortfall. Re-plan against the root request shape so later partial
+      // continuations still resolve identifiers such as Q006 rather than
+      // silently starting a new Q001..Q003 slot universe.
+      const originalSlotPlanInput = parent.continuation?.originalSlotPlanInput || {
+        targetCount: Number(original.count),
+        questionTypes: original.questionTypes || [],
+        questionTypeDistribution: original.questionTypeDistribution || [],
+        difficulty: original.difficulty || 'medium',
+        sourceStimulus: original.sourceStimulus || null,
+      };
+      const originalPlan = planQuestionSlots(originalSlotPlanInput);
+      const missingSlots = originalPlan.slots.filter((slot) => missingSlotIds.includes(slot.slotId));
+      if (missingSlots.length !== missingSlotIds.length) {
+        return res.status(409).json({
+          error: 'The saved missing-slot plan no longer matches the original request.',
+          code: 'MISSING_SLOT_PLAN_INVALID',
+        });
+      }
+
+      const distribution = [...missingSlots.reduce((counts, slot) => {
+        counts.set(slot.questionType, (counts.get(slot.questionType) || 0) + 1);
+        return counts;
+      }, new Map()).entries()].map(([type, count]) => ({ type, count }));
+      const deliveredTexts = (parent.resultPayload?.questions || [])
+        .map((question) => String(question?.questionText || '').trim())
+        .filter(Boolean);
+      const payload = {
+        ...original,
+        count: missingSlots.length,
+        questionTypes: distribution.map((entry) => entry.type),
+        questionTypeDistribution: distribution,
+        // Existing accepted text participates in the usual novelty checks;
+        // it is not copied into the child result and cannot be charged again.
+        existingQuestions: [...new Set([
+          ...(Array.isArray(original.existingQuestions) ? original.existingQuestions : []),
+          ...deliveredTexts,
+        ])],
+      };
+      const queued = await enqueueQuestionGenerationRun({
+        user: req.user,
+        body: payload,
+        continuation: {
+          parentRunId: String(parent._id),
+          slots: missingSlots,
+          evidencePlanSnapshot: parent.evidencePlanSnapshot || null,
+          originalSlotPlanInput,
+        },
+      });
+      return res.status(202).json({
+        ...queued,
+        requestedRemainingCount: missingSlots.length,
+        parentRunId: parent._id,
+      });
+    } catch (error) {
+      return next(error);
+    }
+  }
+);
+
+router.get(
+  '/question-generation-jobs/:runId',
+  requireAuth,
+  requireTenant,
+  requireRole('EXAM_CREATOR', 'TENANT_ADMIN'),
+  async (req, res, next) => {
+    try {
+      const run = await AIGenerationRun.findOne({ _id: req.params.runId, tenantId: req.user.tenantId })
+        .select('+resultPayload +partialResultPayload')
+        .lean();
+      if (!run || !canReadGenerationRun(req.user, run)) return res.status(404).json({ error: 'Generation job not found.' });
+      const activePartial = await materializeVerifiedPartial({
+        tenantId: req.user.tenantId,
+        payload: run.partialResultPayload,
+      });
+      return res.json({
+        job: {
+          jobId: run.jobId || String(run._id), runId: run._id, status: run.status,
+          progress: run.progress || 0, stage: run.progressStage || run.status,
+          message: run.progressMessage || '', requestedCount: run.requestedCount,
+          acceptedCount: run.acceptedCount, verifiedCount: run.verifiedCount || 0, supplementedCount: run.supplementedCount,
+          error: run.errorMessage || '', errorCode: run.errorCode || '',
+          quotaChargedCount: run.quotaChargedCount || 0,
+          quotaAccountingStatus: run.quotaAccountingStatus || 'PENDING',
+          performance: run.performance || null,
+          createdAt: run.createdAt, startedAt: run.startedAt, completedAt: run.completedAt,
+          // Active jobs expose only verified partial candidates. No raw model
+          // draft, prompt, source-plan payload or unverified question is ever
+          // returned to the browser.
+          result: ['COMPLETED', 'PARTIAL', 'PARTIAL_SUCCESS'].includes(run.status)
+            ? await materializeVerifiedPartial({
+              tenantId: req.user.tenantId,
+              payload: run.resultPayload || run.partialResultPayload,
+            })
+            : activePartial,
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+);
+
+router.post(
+  '/generate-questions',
+  aiRateLimiter,
+  requireAuth,
+  requireTenant,
+  requireRole('EXAM_CREATOR', 'TENANT_ADMIN'),
+  generationValidationRules,
+  generateQuestionsController
 );
 
 // Generate answer key from uploaded file using AI

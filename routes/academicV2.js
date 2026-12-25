@@ -5,6 +5,8 @@ import {
 } from '../models/academic/index.js';
 import Tenant from '../models/Tenant.js';
 import User from '../models/User.js';
+import Exam from '../models/Exam.js';
+import ExamAttempt from '../models/ExamAttempt.js';
 import {
   assertOrganizationUnitValid, assertSingleRootPerTenant, assertProgramValid, assertSpecializationValid,
   assertCurriculumVersionValid, assertAcademicPeriodValid, assertCourseValid,
@@ -26,7 +28,7 @@ import {
 } from '../services/organizationContextService.js';
 
 // Explicit-domain-model replacement for routes/academic.js — see
-// docs/XAMIGO_V2_ARCHITECTURE_CONVERGENCE_MAP.md. Each resource gets its
+// DOCS/architecture/XAMIGO_V2_ARCHITECTURE_CONVERGENCE_MAP.md. Each resource gets its
 // own relational-integrity check (services/academicIntegrityService.js)
 // instead of the generic "every referenced id belongs to this tenant" check
 // the old AcademicEntity router used, which could not express "belongs to
@@ -171,7 +173,7 @@ router.get('/staff', requireAuth, requireTenant, enforceTenantBoundaries, requir
         staffFilter.$and = [{
           $or: [
             { primaryOrganizationUnitId: { $in: unitIds } },
-            { organizationUnitAccess: { $in: unitIds } },
+            { 'organizationUnitAccess.organizationUnitId': { $in: unitIds } },
           ],
         }];
       }
@@ -417,8 +419,6 @@ router.post('/academic-sections/:sectionId/candidates', requireAuth, requireTena
             roles: ['CANDIDATE'],
             tenantId: req.user.tenantId,
             actorId: req.user._id,
-            primaryOrganizationUnitId: program.organizationUnitId || null,
-            organizationUnitAccess: program.organizationUnitId ? [{ organizationUnitId: program.organizationUnitId, grantedBy: req.user._id }] : [],
           });
         } catch (roleError) {
           if (roleError?.status) return res.status(roleError.status).json({ error: roleError.message });
@@ -524,8 +524,6 @@ router.post('/enrollments/bulk', ...canManage, async (req, res, next) => {
           roles: ['CANDIDATE'],
           tenantId: req.user.tenantId,
           actorId: req.user._id,
-          primaryOrganizationUnitId: program.organizationUnitId || null,
-          organizationUnitAccess: program.organizationUnitId ? [{ organizationUnitId: program.organizationUnitId, grantedBy: req.user._id }] : [],
         });
       }
       const existing = await Enrollment.findOne({
@@ -599,6 +597,8 @@ router.get('/my-course-offerings', requireAuth, requireTenant, enforceTenantBoun
   } catch (error) { return next(error); }
 });
 
+const ENROLLMENT_STATUSES = ['ACTIVE', 'INACTIVE', 'COMPLETED', 'WITHDRAWN'];
+
 router.get('/course-offerings/:id/students', requireAuth, requireTenant, enforceTenantBoundaries, requireRole('ACADEMIC_ADMIN', 'TEACHER'), async (req, res, next) => {
   try {
     const scopedFilter = await buildAcademicListFilter(req.user, 'course-offerings');
@@ -607,15 +607,71 @@ router.get('/course-offerings/:id/students', requireAuth, requireTenant, enforce
     // boundary and let a teacher address another teacher's offering by id.
     const offering = await CourseOffering.findOne({ $and: [scopedFilter, { _id: req.params.id }] }).lean();
     if (!offering) return res.status(404).json({ error: 'Assigned course offering not found.' });
+
+    const { enrollmentStatus, examId, attemptStatus, scoreMin, scoreMax, passFail, dateFrom, dateTo, deliveryMode } = req.query;
     const items = await Enrollment.find({
       tenantId: req.user.tenantId,
       academicSessionId: offering.academicSessionId,
       programId: offering.programId,
-      status: 'ACTIVE',
+      status: ENROLLMENT_STATUSES.includes(enrollmentStatus) ? enrollmentStatus : 'ACTIVE',
       ...(offering.cohortId ? { cohortId: offering.cohortId } : {}),
       ...(offering.academicSectionId ? { academicSectionId: offering.academicSectionId } : {}),
     }).populate('userId', 'name email academicProfile').sort({ createdAt: 1 }).lean();
-    return res.json({ items });
+
+    // Every filter below only NARROWS the roster already bounded above by
+    // buildAcademicListFilter/the offering's own scope — it never introduces
+    // a new way to reach a student outside the teacher's assigned class.
+    const hasAttemptFilter = examId || attemptStatus || scoreMin || scoreMax || passFail || dateFrom || dateTo || deliveryMode;
+    if (!hasAttemptFilter) return res.json({ items });
+
+    if (passFail && !examId) {
+      return res.status(400).json({ error: 'examId is required to filter by pass/fail.' });
+    }
+
+    const userIds = items.map((enrollment) => enrollment.userId?._id).filter(Boolean);
+    const attemptFilter = { tenantId: req.user.tenantId, userId: { $in: userIds } };
+    if (examId) attemptFilter.examId = examId;
+    if (attemptStatus === 'completed') attemptFilter.isCompleted = true;
+    if (attemptStatus === 'in-progress') attemptFilter.isCompleted = false;
+    if (dateFrom || dateTo) {
+      attemptFilter.createdAt = {
+        ...(dateFrom ? { $gte: new Date(dateFrom) } : {}),
+        ...(dateTo ? { $lte: new Date(dateTo) } : {}),
+      };
+    }
+
+    let attempts = await ExamAttempt.find(attemptFilter)
+      .select('userId examId scoreSummary.percentage isCompleted')
+      .lean();
+
+    if (scoreMin || scoreMax) {
+      attempts = attempts.filter((attempt) => {
+        const percentage = attempt.scoreSummary?.percentage;
+        if (percentage == null) return false;
+        return (!scoreMin || percentage >= Number(scoreMin)) && (!scoreMax || percentage <= Number(scoreMax));
+      });
+    }
+
+    if (passFail) {
+      const exam = await Exam.findOne({ _id: examId, tenantId: req.user.tenantId }).select('passingPercentage').lean();
+      if (!exam) return res.status(404).json({ error: 'Exam not found.' });
+      const threshold = exam.passingPercentage ?? 60;
+      attempts = attempts.filter((attempt) => {
+        const percentage = attempt.scoreSummary?.percentage ?? 0;
+        return passFail === 'pass' ? percentage >= threshold : percentage < threshold;
+      });
+    }
+
+    if (deliveryMode) {
+      const examIds = [...new Set(attempts.map((attempt) => String(attempt.examId)))];
+      const matchingExams = await Exam.find({ _id: { $in: examIds }, tenantId: req.user.tenantId, deliveryMode }).select('_id').lean();
+      const okExamIds = new Set(matchingExams.map((exam) => String(exam._id)));
+      attempts = attempts.filter((attempt) => okExamIds.has(String(attempt.examId)));
+    }
+
+    const matchingUserIds = new Set(attempts.map((attempt) => String(attempt.userId)));
+    const filteredItems = items.filter((enrollment) => matchingUserIds.has(String(enrollment.userId?._id)));
+    return res.json({ items: filteredItems });
   } catch (error) { return next(error); }
 });
 

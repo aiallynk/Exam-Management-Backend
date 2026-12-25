@@ -59,7 +59,7 @@ export const canCandidateAccessExam = async (userId, examId) => {
   try {
     const User = (await import('../models/User.js')).default;
     const [user, exam, publicExam, assigned] = await Promise.all([
-      User.findById(userId).select('role tenantId').lean(),
+      User.findById(userId).select('role roles tenantId').lean(),
       Exam.findById(examId).select('tenantId isActive').lean(),
       isExamPublicForCandidates(examId),
       isCandidateAssignedToExam(userId, examId),
@@ -69,7 +69,12 @@ export const canCandidateAccessExam = async (userId, examId) => {
       return false;
     }
 
-    if (user.role !== 'CANDIDATE') {
+    // roles[] is authoritative (falls back to the legacy single `role` for
+    // pre-multi-role users); a user's primary `role` never changes once set
+    // (see services/userRoleService.js), so a CANDIDATE granted EXAM_CREATOR
+    // later keeps role:'EXAM_CREATOR' forever while roles[] correctly still
+    // includes CANDIDATE.
+    if (!hasRole(user, 'CANDIDATE')) {
       return false;
     }
 

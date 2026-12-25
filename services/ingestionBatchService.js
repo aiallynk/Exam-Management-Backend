@@ -73,6 +73,9 @@ export const cloneEmbeddingsFromDuplicateSource = async ({ tenantId, targetSourc
     contentHash: chunk.contentHash,
     sectionTitle: chunk.sectionTitle || '',
     sectionLevel: chunk.sectionLevel || 'CHUNK',
+    pageStart: Number.isFinite(chunk.pageStart) ? chunk.pageStart : undefined,
+    pageEnd: Number.isFinite(chunk.pageEnd) ? chunk.pageEnd : undefined,
+    metadataConfidence: chunk.metadataConfidence || 'UNKNOWN',
     embedding: chunk.embedding,
     embeddingModel: chunk.embeddingModel,
   }));

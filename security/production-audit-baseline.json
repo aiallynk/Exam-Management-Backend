@@ -1,0 +1,17 @@
+{
+  "updatedAt": "2026-09-22",
+  "command": "npm audit --omit=dev --json",
+  "policy": {
+    "critical": "block",
+    "high": "block",
+    "moderate": "report",
+    "low": "report"
+  },
+  "observed": {
+    "critical": 0,
+    "high": 0,
+    "moderate": 0,
+    "low": 0
+  },
+  "notes": "This records the current production-only audit baseline. Any future Moderate or Low finding remains visible in CI artifacts and requires a documented acceptance decision."
+}

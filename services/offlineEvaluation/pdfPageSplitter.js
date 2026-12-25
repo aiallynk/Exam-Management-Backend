@@ -13,7 +13,7 @@ import { logError } from '../../utils/logger.js';
 // (services/import_scanned_pdf.py, 300 DPI) that
 // services/questionImportImageService.js's runScannedPdfProcessor already
 // uses for question-paper import — see
-// docs/XAMIGO_V2_OFFLINE_EVALUATION_INSPECTION.md Part 3/12. Not a copy of
+// DOCS/history/XAMIGO_V2_OFFLINE_EVALUATION_INSPECTION.md Part 3/12. Not a copy of
 // that function: it uploads via the PUBLIC putImage, which is wrong for
 // candidate answer scripts (see imageStorage.js's PRIVATE_ROOT_PREFIX
 // comment), so this module drives the same script directly and uploads

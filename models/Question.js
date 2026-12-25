@@ -368,6 +368,17 @@ const QuestionSchema = new mongoose.Schema(
             enum: ['SUPPORTED', 'PARTIALLY_SUPPORTED', 'UNSUPPORTED', 'NOT_APPLICABLE'],
             default: undefined,
           },
+          // DIRECT = answer-critical facts are explicit in the evidence;
+          // PASSAGE_ANCHORED = exact authoritative passage shown to candidate;
+          // CONTEXT_DERIVED = source-backed creative stimulus plus an authored
+          // pedagogical form; LOW_SUPPORT = reviewable partial support.
+          groundingMode: {
+            type: String,
+            enum: ['DIRECT', 'PASSAGE_ANCHORED', 'CONTEXT_DERIVED', 'LOW_SUPPORT'],
+            default: undefined,
+          },
+          groundingConfidence: { type: Number, min: 0, max: 1, default: undefined },
+          groundingBand: { type: String, enum: ['HIGH', 'MEDIUM', 'LOW'], default: undefined },
           // Frozen, educator-facing source references. Xamigo assigns every
           // value from persisted LibraryResource / ContextSource / ContextChunk
           // metadata — the AI provider never contributes any of these.
@@ -394,7 +405,7 @@ const QuestionSchema = new mongoose.Schema(
                   relevanceScoreInternal: { type: Number, default: undefined },
                   usage: {
                     type: [String],
-                    enum: ['QUESTION_CONCEPT', 'ANSWER_SUPPORT', 'SCENARIO_CONTEXT', 'IMAGE_CONTEXT'],
+                    enum: ['QUESTION_CONCEPT', 'ANSWER_SUPPORT', 'SCENARIO_CONTEXT', 'PASSAGE_STIMULUS', 'IMAGE_CONTEXT'],
                     default: undefined,
                   },
                 },

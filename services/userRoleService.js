@@ -3,6 +3,11 @@ import { ALL_ROLES, normalizeRoles, hasRole, hasAnyRole, hasAllRoles } from '../
 import { resolveTenantFeature } from './tenantFeatureService.js';
 import { generateSecurePassword } from '../utils/passwordValidator.js';
 import { normalizeCandidateAcademicProfile } from '../utils/candidateAcademicProfile.js';
+import {
+  UserRoleCompatibilityError,
+  validateUserRoleCompatibility,
+  requiresHomeOperationalLocation,
+} from './userRoleCompatibilityService.js';
 
 /**
  * Single source of truth for creating tenant users and adding/removing
@@ -23,6 +28,7 @@ export class UserRoleError extends Error {
 }
 
 export { ALL_ROLES, normalizeRoles, hasRole, hasAnyRole, hasAllRoles };
+export { validateUserRoleCompatibility, requiresHomeOperationalLocation };
 
 // The evaluator-management convenience action remains limited to active
 // Exam Creators. Tenant Admin's canonical multi-role editor can explicitly
@@ -74,14 +80,20 @@ export async function createTenantUser({
     throw new UserRoleError(422, 'SUPER_ADMIN accounts cannot be created through tenant user management.');
   }
 
-  const requestedRoles = Array.from(new Set(
-    (Array.isArray(roles) && roles.length ? roles : [role]).map((value) => String(value || '').trim().toUpperCase())
-  ));
-  if (!requestedRoles.includes(role)) {
-    throw new UserRoleError(422, 'The primary role must also be included in roles.');
+  let requestedRoles;
+  try {
+    requestedRoles = validateUserRoleCompatibility({ role, roles });
+  } catch (error) {
+    if (error instanceof UserRoleCompatibilityError) {
+      throw new UserRoleError(error.status, error.message);
+    }
+    throw error;
   }
-  if (requestedRoles.some((requestedRole) => !ALL_ROLES.includes(requestedRole) || requestedRole === 'SUPER_ADMIN')) {
-    throw new UserRoleError(422, 'One or more requested tenant roles are unsupported.');
+  if (requestedRoles.includes('SUPER_ADMIN')) {
+    throw new UserRoleError(422, 'SUPER_ADMIN accounts cannot be created through tenant user management.');
+  }
+  if (requiresHomeOperationalLocation(requestedRoles) && !primaryOrganizationUnitId) {
+    throw new UserRoleError(422, 'A home location is required for Academic Admin, Teacher, and Exam Creator accounts.');
   }
   if (requestedRoles.includes('ACADEMIC_ADMIN')) {
     const wholeTenant = academicAdminScope?.wholeTenant === true;
@@ -154,11 +166,18 @@ export async function addRole(user, role, { actorId, tenantId, accessExpiresAt }
   if (!ALL_ROLES.includes(role)) {
     throw new UserRoleError(422, `Unsupported role: ${role}`);
   }
+  const current = new Set(normalizeRoles(user));
+  try {
+    validateUserRoleCompatibility({ role: user.role, roles: [...current, role] });
+  } catch (error) {
+    if (error instanceof UserRoleCompatibilityError) {
+      throw new UserRoleError(error.status, error.message);
+    }
+    throw error;
+  }
   if (role === 'EVALUATOR') {
     await assertEvaluatorRoleAllowed(tenantId ?? user.tenantId);
   }
-
-  const current = new Set(normalizeRoles(user));
   const alreadyHasRole = current.has(role);
   const wasEnabled = user.evaluatorAccess?.enabled === true;
   current.add(role);

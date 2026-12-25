@@ -1,7 +1,9 @@
 const MODEL_PRICING_USD_PER_1M = Object.freeze({
   'gpt-4o-mini': { input: 0.15, output: 0.6 },
   'gpt-4o': { input: 5, output: 15 },
-  'gpt-5.6-luna-medium': { input: 0.2, output: 0.8 },
+  // Luna pricing is deployment configuration, not a source-code claim. A
+  // missing price yields an explicitly unavailable estimate at the caller.
+  'gpt-5.6-luna': { input: Number(process.env.OPENAI_GPT_56_LUNA_INPUT_USD_PER_1M || 0), output: Number(process.env.OPENAI_GPT_56_LUNA_OUTPUT_USD_PER_1M || 0) },
   'gpt-4.1': { input: 2, output: 8 },
   'gpt-4.1-mini': { input: 0.4, output: 1.6 },
   'gpt-4.1-nano': { input: 0.1, output: 0.4 },
@@ -25,7 +27,7 @@ const IMAGE_GENERATION_FLAT_USD = Object.freeze({
 });
 
 const KNOWN_MODEL_PREFIXES = Object.freeze([
-  'gpt-5.6-luna-medium',
+  'gpt-5.6-luna',
   'gpt-4o-mini',
   'gpt-4o',
   'gpt-4.1-mini',
@@ -44,7 +46,7 @@ const DEFAULT_PRICING_USD_PER_1M = Object.freeze({
   output: 0.6,
 });
 
-export const USD_TO_INR_RATE = Number(process.env.USD_TO_INR_RATE || 83);
+export const USD_TO_INR_RATE = Number(process.env.USD_TO_INR_RATE || 97);
 
 const toNumber = (value) => {
   const numeric = Number(value);
@@ -73,6 +75,15 @@ export const normalizeModelName = (model) => {
 export const getModelPricing = (model) => {
   const normalizedModel = normalizeModelName(model);
   return MODEL_PRICING_USD_PER_1M[normalizedModel] || DEFAULT_PRICING_USD_PER_1M;
+};
+
+export const isModelPricingConfigured = (model) => {
+  const normalizedModel = normalizeModelName(model);
+  if (normalizedModel === 'gpt-5.6-luna') {
+    const pricing = MODEL_PRICING_USD_PER_1M[normalizedModel];
+    return Number(pricing?.input) > 0 || Number(pricing?.output) > 0;
+  }
+  return Boolean(MODEL_PRICING_USD_PER_1M[normalizedModel]);
 };
 
 export const estimateCostUsd = ({

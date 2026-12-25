@@ -5,6 +5,7 @@ import {
   classifyPdfTextLayer,
   computeChunkContentHash,
   computeFileContentHash,
+  semanticChunkDocument,
   semanticChunkText,
   PDF_PAGE_CLASS,
 } from '../services/contentExtractionService.js';
@@ -32,6 +33,22 @@ test('semanticChunkText preserves paragraph boundaries', () => {
   const chunks = semanticChunkText(text, { targetChars: 80, overlapChars: 10, minChars: 20 });
   assert.ok(chunks.length >= 1);
   assert.ok(chunks[0].includes('Chapter 1'));
+});
+
+test('semanticChunkDocument preserves native PDF page boundaries without inventing missing pages', () => {
+  const chunks = semanticChunkDocument({
+    text: 'fallback full document text',
+    pageTexts: [
+      'Chapter One\nPlants convert light energy into chemical energy.',
+      '',
+      'Chapter Two\nChlorophyll absorbs sunlight in leaves.',
+    ],
+  }, { targetChars: 120, minChars: 12 });
+
+  assert.deepEqual(chunks.map((chunk) => chunk.pageStart), [1, 3]);
+  assert.deepEqual(chunks.map((chunk) => chunk.pageEnd), [1, 3]);
+  assert.equal(chunks[0].sectionTitle, 'Chapter One');
+  assert.equal(chunks[1].sectionTitle, 'Chapter Two');
 });
 
 test('chunk and file hashes are stable', () => {

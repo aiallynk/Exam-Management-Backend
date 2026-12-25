@@ -64,7 +64,7 @@ import {
   saveCodingSubmissionRecord,
 } from '../services/codingSubmissionService.js';
 import { normalizeCodingLanguage } from '../utils/codingQuestions.js';
-import { hasRole } from '../utils/userRoles.js';
+import { hasRole, hasAnyRole } from '../utils/userRoles.js';
 import offlineEvaluationConfig from '../config/offlineEvaluationConfig.js';
 import { ANSWER_SCRIPT_JOB, enqueueAnswerScriptStage } from '../services/offlineEvaluation/answerScriptQueueService.js';
 import { routeAndEvaluate } from '../services/offlineEvaluation/evaluationRouterService.js';
@@ -1030,7 +1030,7 @@ const scheduleDeferredCodingEvaluation = ({
   });
 };
 
-const ADMIN_VIEWER_ROLES = new Set(['SUPER_ADMIN', 'TENANT_ADMIN', 'EXAM_CREATOR']);
+export const ADMIN_VIEWER_ROLES = new Set(['SUPER_ADMIN', 'TENANT_ADMIN', 'EXAM_CREATOR']);
 
 // isExamResultsReleased is imported from ../utils/resultVisibility.js — the
 // single source of truth shared with routes/candidates.js and
@@ -1042,8 +1042,18 @@ const isCertificatesReleased = (exam) => {
   return !Number.isNaN(sentAt.getTime()) && sentAt <= new Date();
 };
 
-const canBypassReleaseWindow = ({ userRole, canReviewAnswers = false }) =>
-  ADMIN_VIEWER_ROLES.has(userRole) || Boolean(canReviewAnswers);
+// `ADMIN_VIEWER_ROLES` membership alone is NOT tenant-scoped — a TENANT_ADMIN
+// or EXAM_CREATOR from any tenant would otherwise bypass the release window
+// for any other tenant's attempt. `resourceTenantId` (the attempt's own
+// tenantId) closes that: only SUPER_ADMIN (tenant-less by design) or a
+// same-tenant admin/creator bypasses; everyone else needs the existing
+// tenant-scoped `canReviewAnswers` (hasExamPermission) grant.
+export const canBypassReleaseWindow = ({ actor, resourceTenantId, canReviewAnswers = false }) => {
+  if (Boolean(canReviewAnswers)) return true;
+  if (!hasAnyRole(actor, [...ADMIN_VIEWER_ROLES])) return false;
+  if (hasRole(actor, 'SUPER_ADMIN')) return true;
+  return Boolean(actor?.tenantId) && Boolean(resourceTenantId) && String(actor.tenantId) === String(resourceTenantId);
+};
 
 const ensureQuestionPaperImagesReady = async ({ tenantId, questionPaperId, examId }) => {
   if (!questionPaperId || !examId) return;
@@ -1117,7 +1127,7 @@ const persistRubricOverride = ({ answer, rubric, rubricScores, userId, overrideR
 };
 
 // Get all attempts (universal: based on exam permissions)
-router.get('/', requireAuth, requireTenant, enforceTenantBoundaries, async (req, res, next) => {
+router.get('/', requireAuth, requireTenant, enforceTenantBoundaries, validateObjectIds('examId', 'sessionId', 'userId'), async (req, res, next) => {
   try {
     const { page = 1, limit = 20, examId, sessionId, userId } = req.query;
     const skip = (parseInt(page) - 1) * parseInt(limit);
@@ -1129,7 +1139,7 @@ router.get('/', requireAuth, requireTenant, enforceTenantBoundaries, async (req,
     if (sessionId) filter.sessionId = sessionId;
 
     // SUPER_ADMIN and EXAM_CREATOR can see all attempts in their scope
-    if (req.user.role === 'SUPER_ADMIN' || req.user.role === 'EXAM_CREATOR') {
+    if (hasAnyRole(req.user, ['SUPER_ADMIN', 'EXAM_CREATOR'])) {
       if (userId) {
         filter.userId = userId;
       }
@@ -1161,7 +1171,7 @@ router.get('/', requireAuth, requireTenant, enforceTenantBoundaries, async (req,
 
     const total = await ExamAttempt.countDocuments(filter);
 
-    const privilegedViewer = ADMIN_VIEWER_ROLES.has(req.user.role);
+    const privilegedViewer = hasAnyRole(req.user, [...ADMIN_VIEWER_ROLES]);
     const sanitizedAttempts = attempts.map((attemptDoc) => {
       const attemptObj = attemptDoc.toObject();
       const released = isExamResultsReleased(attemptObj.examId);
@@ -2062,7 +2072,7 @@ export const submitAttemptHandler = async (req, res, next) => {
       // (or whether) the attempt was disqualified.
       const scoringVisible = canCandidateViewScore({
         exam: attempt.examId,
-        isPrivileged: ADMIN_VIEWER_ROLES.has(req.user.role),
+        isPrivileged: hasAnyRole(req.user, [...ADMIN_VIEWER_ROLES]),
         canReviewAnswers,
       });
       const summary = {
@@ -2829,7 +2839,7 @@ export const submitAttemptHandler = async (req, res, next) => {
     // resultVisibility.js.
     const scoringVisible = canCandidateViewScore({
       exam: attempt.examId,
-      isPrivileged: ADMIN_VIEWER_ROLES.has(req.user.role),
+      isPrivileged: hasAnyRole(req.user, [...ADMIN_VIEWER_ROLES]),
       canReviewAnswers,
     });
     const savedAnswers = scoringVisible ? await Answer.find({ attemptId: attempt._id }) : [];
@@ -2957,7 +2967,8 @@ router.get('/:attemptId/results', requireAuth, validateObjectId('attemptId'), as
     const isOwnAttempt = attempt.userId._id.toString() === req.user._id.toString();
 
     const canViewAnyAttempt = canBypassReleaseWindow({
-      userRole: req.user.role,
+      actor: req.user,
+      resourceTenantId: attempt.tenantId,
       canReviewAnswers,
     });
 
@@ -3034,9 +3045,13 @@ router.patch('/:attemptId', requireAuth, validateObjectId('attemptId'), async (r
 
     const { tabSwitchCount, isDisqualified, disqualifyReason, lastActivity } = req.body;
 
-    if (tabSwitchCount !== undefined) attempt.tabSwitchCount = tabSwitchCount;
-    if (isDisqualified !== undefined) attempt.isDisqualified = isDisqualified;
-    if (disqualifyReason !== undefined) attempt.disqualifyReason = disqualifyReason;
+    // The candidate reports their own proctoring events, so these only move one way:
+    // a count never decreases and a disqualification is never lifted here.
+    if (disqualifyReason !== undefined && !attempt.isDisqualified) attempt.disqualifyReason = disqualifyReason;
+    if (isDisqualified !== undefined) attempt.isDisqualified = Boolean(attempt.isDisqualified || isDisqualified === true);
+    if (tabSwitchCount !== undefined && Number.isFinite(Number(tabSwitchCount))) {
+      attempt.tabSwitchCount = Math.max(Number(attempt.tabSwitchCount) || 0, Number(tabSwitchCount));
+    }
     if (lastActivity !== undefined) attempt.lastActivity = new Date(lastActivity);
 
     await attempt.save();
@@ -3064,7 +3079,8 @@ router.get('/:attemptId/certificate', requireAuth, validateObjectId('attemptId')
     const isOwnAttempt = attempt.userId._id.toString() === req.user._id.toString();
 
     const canViewAnyAttempt = canBypassReleaseWindow({
-      userRole: req.user.role,
+      actor: req.user,
+      resourceTenantId: attempt.tenantId,
       canReviewAnswers,
     });
 
@@ -3207,6 +3223,15 @@ router.post(
         return res.status(404).json({ error: 'Attempt not found' });
       }
 
+      // Tenant safety guard
+      if (
+        req.user?.tenantId &&
+        attempt.tenantId &&
+        String(req.user.tenantId) !== String(attempt.tenantId)
+      ) {
+        return res.status(403).json({ error: 'Forbidden - Attempt belongs to different tenant' });
+      }
+
       const beforeState = {
         reAttemptAllowed: attempt.reAttemptAllowed,
       };
@@ -3268,6 +3293,15 @@ router.post(
         return res.status(404).json({ error: 'Attempt not found' });
       }
 
+      // Tenant safety guard
+      if (
+        req.user?.tenantId &&
+        attempt.tenantId &&
+        String(req.user.tenantId) !== String(attempt.tenantId)
+      ) {
+        return res.status(403).json({ error: 'Forbidden - Attempt belongs to different tenant' });
+      }
+
       const beforeStatus = attempt.adminFlags?.status || null;
 
       attempt.adminFlags = {
@@ -3326,6 +3360,15 @@ router.post(
       const attempt = await ExamAttempt.findById(req.params.attemptId);
       if (!attempt) {
         return res.status(404).json({ error: 'Attempt not found' });
+      }
+
+      // Tenant safety guard
+      if (
+        req.user?.tenantId &&
+        attempt.tenantId &&
+        String(req.user.tenantId) !== String(attempt.tenantId)
+      ) {
+        return res.status(403).json({ error: 'Forbidden - Attempt belongs to different tenant' });
       }
 
       if (!attempt.adminNotes) {
@@ -4211,6 +4254,7 @@ router.post(
         uploaderId: script.createdBy || req.user._id,
         batchId: script.batchId,
         version: attempt.reviewCompletion.version,
+        replaceFinished: true,
       });
       await logAuditEvent(AUDIT_ACTIONS.OFFLINE_SCRIPT_FINALIZED, {
         userId: req.user._id, userRole: req.user.role, tenantId: attempt.tenantId,
@@ -4244,6 +4288,15 @@ router.post(
       const attempt = await ExamAttempt.findById(req.params.attemptId);
       if (!attempt) {
         return res.status(404).json({ error: 'Attempt not found' });
+      }
+
+      // Tenant safety guard
+      if (
+        req.user?.tenantId &&
+        attempt.tenantId &&
+        String(req.user.tenantId) !== String(attempt.tenantId)
+      ) {
+        return res.status(403).json({ error: 'Forbidden - Attempt belongs to different tenant' });
       }
 
       if (!attempt.isCompleted) {
@@ -4350,6 +4403,15 @@ router.post(
         return res.status(404).json({ error: 'Attempt not found' });
       }
 
+      // Tenant safety guard
+      if (
+        req.user?.tenantId &&
+        attempt.tenantId &&
+        String(req.user.tenantId) !== String(attempt.tenantId)
+      ) {
+        return res.status(403).json({ error: 'Forbidden - Attempt belongs to different tenant' });
+      }
+
       if (attempt.isCompleted) {
         return res.status(400).json({ error: 'Cannot resume a completed attempt' });
       }
@@ -4385,6 +4447,15 @@ router.get(
 
       if (!attempt) {
         return res.status(404).json({ error: 'Attempt not found' });
+      }
+
+      // Tenant safety guard
+      if (
+        req.user?.tenantId &&
+        attempt.tenantId &&
+        String(req.user.tenantId) !== String(attempt.tenantId)
+      ) {
+        return res.status(403).json({ error: 'Forbidden - Attempt belongs to different tenant' });
       }
 
       if (attempt.userId._id.toString() !== req.params.userId) {
@@ -4715,7 +4786,8 @@ router.post(
       );
       const scoringVisible =
         canBypassReleaseWindow({
-          userRole: req.user.role,
+          actor: req.user,
+          resourceTenantId: updatedAttempt.tenantId,
           canReviewAnswers,
         }) || isExamResultsReleased(updatedAttempt.examId);
 

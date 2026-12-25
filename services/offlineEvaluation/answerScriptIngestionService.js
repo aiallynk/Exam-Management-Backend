@@ -19,7 +19,7 @@ import { logError } from '../../utils/logger.js';
 // The Part P "job" this phase actually runs — a fire-and-forget async
 // function kicked off after the upload HTTP response is already sent (see
 // routes/answerScripts.js), not a real queue (see
-// docs/XAMIGO_V2_OFFLINE_EVALUATION_INSPECTION.md Part 8 for why). Every
+// DOCS/history/XAMIGO_V2_OFFLINE_EVALUATION_INSPECTION.md Part 8 for why). Every
 // stage updates AnswerScript.processingMeta/status so the frontend can
 // poll real progress, never a fabricated percentage.
 

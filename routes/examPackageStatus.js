@@ -1,6 +1,7 @@
 import express from 'express';
 import { requireAuth } from '../middleware/auth.js';
 import { requireRole } from '../middleware/roles.js';
+import { hasAnyRole, hasRole } from '../utils/userRoles.js';
 import { requireTenant } from '../middleware/multiTenant.js';
 import {
   canCandidateAccessSession,
@@ -189,7 +190,7 @@ router.get(
         return res.status(403).json({ error: 'Access denied' });
       }
 
-      const isPackageManagerRole = ['EXAM_CREATOR', 'TENANT_ADMIN'].includes(req.user.role);
+      const isPackageManagerRole = hasAnyRole(req.user, ['EXAM_CREATOR', 'TENANT_ADMIN']);
       if (!isPackageManagerRole) {
         const canAttempt = await canCandidateAccessSession(req.user._id, session);
         if (!canAttempt) {
@@ -206,7 +207,7 @@ router.get(
       })
         .select('questionPaperId')
         .lean();
-      if (!assignment?.questionPaperId && req.user.role === 'CANDIDATE') {
+      if (!assignment?.questionPaperId && hasRole(req.user, 'CANDIDATE')) {
         assignment = await assignQuestionPaperToStudent({
           session,
           userId: req.user._id,

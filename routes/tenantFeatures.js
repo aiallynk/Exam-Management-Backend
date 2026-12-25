@@ -1,8 +1,8 @@
 import express from 'express';
-import mongoose from 'mongoose';
 import { body, validationResult } from 'express-validator';
 import { requireAuth } from '../middleware/auth.js';
 import { requireRole } from '../middleware/roles.js';
+import { requireTenant } from '../middleware/multiTenant.js';
 import TenantFeatureSetting from '../models/TenantFeatureSetting.js';
 import Exam from '../models/Exam.js';
 import {
@@ -15,14 +15,11 @@ import {
 import { AUDIT_ACTIONS, logAuditEvent } from '../utils/auditLogger.js';
 
 const router = express.Router();
-router.use(requireAuth, requireRole('TENANT_ADMIN'));
-router.use((req, res, next) => {
-  if (!mongoose.isValidObjectId(req.user?.tenantId)) {
-    return res.status(403).json({ error: 'Tenant-scoped administrator access is required.' });
-  }
-  return next();
-});
+router.use(requireAuth, requireTenant);
 
+// Effective capability state is safe tenant-scoped read metadata. Creator
+// workspaces need it to hide unavailable affordances; this route grants no
+// feature-management authority and exposes no other tenant's state.
 router.get('/', async (req, res, next) => {
   try {
     const features = await resolveTenantCapabilities(req.user.tenantId);
@@ -30,14 +27,14 @@ router.get('/', async (req, res, next) => {
   } catch (error) { return next(error); }
 });
 
-router.get('/overview', async (req, res, next) => {
+router.get('/overview', requireRole('TENANT_ADMIN'), async (req, res, next) => {
   try {
     const categories = await buildTenantControlsOverview(req.user.tenantId);
     return res.json({ categories });
   } catch (error) { return next(error); }
 });
 
-router.patch('/:featureKey', [body('requestedEnabled').isBoolean()], async (req, res, next) => {
+router.patch('/:featureKey', requireRole('TENANT_ADMIN'), [body('requestedEnabled').isBoolean()], async (req, res, next) => {
   try {
     const errors = validationResult(req);
     if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });

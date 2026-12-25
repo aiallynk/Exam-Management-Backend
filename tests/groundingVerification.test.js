@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {
   decomposeMaterialFacts,
   verifyGroundingAgainstEvidence,
+  resolveGroundingMode,
+  assessGroundingConfidence,
   scoreGroundingHeuristic,
 } from '../services/groundingValidatorService.js';
 
@@ -83,5 +85,51 @@ describe('verifyGroundingAgainstEvidence — 3-way verdict (spec Parts 7, 9, 11)
 
   test('heuristic score still exposed for observability', () => {
     assert.ok(scoreGroundingHeuristic({ questionText: 'photosynthesis glucose', correctAnswer: 'sunlight', retrievedChunks: evidence }) > 0.5);
+  });
+});
+
+describe('context-derived grounding', () => {
+  const scenarioEvidence = [{
+    _id: 'scenario-source-1',
+    text: 'The village faced a water shortage. Students began a conservation campaign and asked residents to save water.',
+  }];
+
+  test('letter-writing framing is contextual while the scenario facts remain source-backed', async () => {
+    assert.equal(resolveGroundingMode({ questionType: 'ESSAY_LETTER' }), 'CONTEXT_DERIVED');
+    const result = await verifyGroundingAgainstEvidence({
+      questionText: 'Using the village water shortage and the students conservation campaign, write a formal letter to the municipal authority suggesting water-saving measures.',
+      correctAnswer: 'A formal letter that refers to the shortage, campaign and practical water-saving measures.',
+      questionType: 'ESSAY_LETTER',
+      evidenceChunks: scenarioEvidence,
+      escalateFn: stubEscalate,
+    });
+    assert.equal(result.verdict, 'SUPPORTED');
+    assert.equal(result.groundingMode, 'CONTEXT_DERIVED');
+    const confidence = assessGroundingConfidence({
+      score: result.score,
+      verdict: result.verdict,
+      groundingMode: result.groundingMode,
+      evidenceChunks: scenarioEvidence,
+    });
+    assert.ok(confidence.confidence >= 0.55);
+    assert.notEqual(confidence.band, 'LOW');
+  });
+
+  test('a partially supported contextual prompt can be identified for review', async () => {
+    const result = await verifyGroundingAgainstEvidence({
+      questionText: 'Write a letter about the village water shortage, student campaign and an unmentioned solar dam project.',
+      correctAnswer: 'A letter proposing the solar dam project.',
+      questionType: 'ESSAY_LETTER',
+      evidenceChunks: scenarioEvidence,
+      escalateFn: async () => ({ byId: new Map(), answerSupported: false }),
+    });
+    assert.notEqual(result.verdict, 'SUPPORTED');
+    const confidence = assessGroundingConfidence({
+      score: result.score,
+      verdict: result.verdict,
+      groundingMode: result.groundingMode,
+      evidenceChunks: scenarioEvidence,
+    });
+    assert.equal(confidence.band, 'LOW');
   });
 });

@@ -4,7 +4,7 @@ import mongoose from 'mongoose';
 // Exam Question (models/Question.js) stays a frozen DELIVERY object: when a
 // creator reuses bank content, the approved QuestionVersion is MATERIALIZED
 // (copied) into a new Question, never referenced live. See
-// docs/XAMIGO_V2_ARCHITECTURE_CONVERGENCE_MAP.md Part 5.
+// DOCS/architecture/XAMIGO_V2_ARCHITECTURE_CONVERGENCE_MAP.md Part 5.
 const QuestionBankItemSchema = new mongoose.Schema({
   tenantId: { type: mongoose.Schema.Types.ObjectId, ref: 'Tenant', required: true, index: true },
   organizationUnitId: { type: mongoose.Schema.Types.ObjectId, ref: 'OrganizationUnit', default: null },

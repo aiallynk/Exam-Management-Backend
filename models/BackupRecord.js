@@ -28,7 +28,7 @@ const BackupRecordSchema = new mongoose.Schema({
   s3Provider: { type: String, default: 's3' }, s3Bucket: { type: String, default: '' },
   s3Region: { type: String, default: '' }, s3ObjectKey: { type: String, default: '' },
   s3StorageClass: { type: String, default: 'STANDARD' }, s3VersionId: { type: String, default: '' }, s3ETag: { type: String, default: '' },
-  encryptionMode: { type: String, enum: ['NONE', 'AES_256_GCM_KMS'], default: 'AES_256_GCM_KMS' },
+  encryptionMode: { type: String, enum: ['NONE', 'SSE-S3', 'SSE-KMS', 'AES_256_GCM_KMS'], default: 'SSE-S3' },
   kmsKeyId: { type: String, default: '' }, encryptedDataKey: { type: String, default: '' },
   encryptionIv: { type: String, default: '' }, encryptionAuthTag: { type: String, default: '' },
   checksumAlgorithm: { type: String, default: 'SHA-256' }, checksum: { type: String, default: '' },

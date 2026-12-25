@@ -58,8 +58,21 @@ export const resolveAssessmentSpecification = async ({ tenantId, purpose = 'OF',
     purpose: normalizedPurpose,
     assessmentType: String(assessmentType || 'EXAM').trim().toUpperCase(),
     academicContext,
-    framework: framework ? { id: String(framework._id), code: framework.code, name: framework.name } : null,
-    frameworkVersion: version ? { id: String(version._id), version: version.version } : null,
+    // Only server-resolved, persisted governance data is exposed to the
+    // authoring blueprint. This prevents a client from inventing framework
+    // scope, status, or rules for the impact panel.
+    framework: framework ? {
+      id: String(framework._id),
+      code: framework.code,
+      name: framework.name,
+      scope: framework.scope || {},
+      status: framework.status,
+    } : null,
+    frameworkVersion: version ? {
+      id: String(version._id),
+      version: version.version,
+      status: version.status,
+    } : null,
     specification: merge(merge(PURPOSE_DEFAULTS[normalizedPurpose], rules), overrides),
     provenance: { defaults: `purpose:${normalizedPurpose}`, frameworkVersionId: version ? String(version._id) : null, creatorOverrideKeys: Object.keys(overrides) },
   };

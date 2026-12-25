@@ -7,7 +7,24 @@ import os from 'os';
 import { fileURLToPath } from 'url';
 import config from './config/env.js';
 import { connect } from './utils/db.js';
-import { requestLogger } from './utils/logger.js';
+import {
+  describeRedisTarget,
+  isRedisConfigured,
+  isLocalRedisTarget,
+  pingRedis,
+} from './config/redisConnection.js';
+import { getQueueMode, getQueueHealth, QUEUE_MODE } from './services/jobs/jobDispatcherService.js';
+import {
+  requestLogger,
+  logger,
+  installConsoleBridge,
+  logServerBanner,
+  logShutdown,
+} from './utils/logger.js';
+
+// Route every console.* call in the process through the structured logger
+// before any other module gets a chance to log.
+installConsoleBridge();
 import { errorHandler, notFound } from './middleware/error.js';
 import { authRateLimiter, apiRateLimiter, aiRateLimiter, uploadRateLimiter } from './middleware/rateLimiter.js';
 import { csrfProtection } from './middleware/csrf.js';
@@ -32,6 +49,7 @@ import systemBackupRoutes from './routes/systemBackup.js';
 import uploadRoutes from './routes/upload.js';
 import aiRoutes from './routes/ai.js';
 import superAdminRoutes from './routes/superAdmin.js';
+import aiCostIntelligenceRoutes from './routes/aiCostIntelligence.js';
 import tenantAdminRoutes from './routes/tenantAdmin.js';
 import tenantFeatureRoutes from './routes/tenantFeatures.js';
 import tenantEvaluatorRoutes from './routes/tenantEvaluators.js';
@@ -62,6 +80,7 @@ import paperTemplateRoutes from './routes/paperTemplates.js';
 import { startSubscriptionExpiryScheduler } from './services/subscriptionLifecycleService.js';
 import { startAutoTenantBackupScheduler } from './services/autoBackupSchedulerService.js';
 import { startIncrementalBackupScheduler } from './services/incrementalBackupSchedulerService.js';
+import { startAnswerScriptStaleSweep } from './services/offlineEvaluation/answerScriptStaleSweep.js';
 import { queueExistingExamPackageBackfillOnStartup } from './services/examPackageRegenerationService.js';
 import { getBackupConfiguration, refreshBackupConfiguration } from './services/backup/backupConfiguration.js';
 import {
@@ -218,12 +237,8 @@ app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 // "blocked by CORS policy" error instead of "file too large".
 app.use(requestTimeout(30000)); // 30 second timeout for all requests
 app.use(requestContextMiddleware);
-app.use((req, _res, next) => {
-  if (config.nodeEnv !== 'production') {
-    console.log(`[REQ] ${new Date().toISOString()} ${req.method} ${req.originalUrl}`);
-  }
-  next();
-});
+// Structured HTTP access log (method, path, status, duration, request id).
+// Replaces the old morgan + ad-hoc [REQ] console line.
 app.use(requestLogger);
 
 const API_BASE_PATHS = ['/api', '/api/v1'];
@@ -345,10 +360,24 @@ const registerApiRoutes = (basePath) => {
   app.use(`${basePath}/examiner-assignments`, examinerAssignmentRoutes);
   app.use(`${basePath}/results`, resultRoutes);
   app.use(`${basePath}/candidates`, candidateRoutes); // Universal: renamed from /api/student to /api/candidates
+  // New backup/restore APIs are intentionally canonical and v1-only. Legacy local-file
+  // endpoints remain mounted below only as a temporary migration compatibility path.
+  if (basePath === '/api/v1') {
+    app.use(`${basePath}/super-admin/backups`, superAdminBackupsRouter);
+    app.use(`${basePath}/tenant-admin/backups`, tenantAdminBackupsRouter);
+    app.use(`${basePath}/super-admin/backup-schedules`, superAdminBackupSchedulesRouter);
+    app.use(`${basePath}/tenant-admin/backup-schedules`, tenantAdminBackupSchedulesRouter);
+    app.use(`${basePath}/super-admin/restores`, superAdminRestoresRouter);
+    app.use(`${basePath}/tenant-admin/restores`, tenantAdminRestoresRouter);
+    app.use(`${basePath}/super-admin/backup-storage-settings`, backupStorageSettingsRouter);
+    app.use(`${basePath}/jobs`, backupJobsRouter);
+  }
+
   app.use(`${basePath}/admin/system`, systemBackupRoutes);
   app.use(`${basePath}/admin`, systemBackupRoutes);
   app.use(`${basePath}/admin`, adminRoutes);
   app.use(`${basePath}/super-admin`, superAdminRoutes);
+  app.use(`${basePath}/super-admin/ai-cost`, aiCostIntelligenceRoutes);
   app.use(`${basePath}/super-admin/system-alerts`, systemAlertRoutes);
   app.use(`${basePath}/tenant-admin`, tenantAdminRoutes);
   app.use(`${basePath}/tenant/features`, tenantFeatureRoutes);
@@ -357,7 +386,7 @@ const registerApiRoutes = (basePath) => {
   // read-only dry-run of scripts/migrateAcademicEntityToExplicitModels.js
   // confirmed zero AcademicEntity records existed in this database, so
   // there was no historical data requiring a compatibility window. See
-  // docs/XAMIGO_V2_ARCHITECTURE_CONVERGENCE_MAP.md.
+  // DOCS/architecture/XAMIGO_V2_ARCHITECTURE_CONVERGENCE_MAP.md.
   app.use(`${basePath}/academic-v2`, academicV2Routes);
   app.use(`${basePath}/question-bank`, questionBankRoutes);
   app.use(`${basePath}/answer-scripts`, answerScriptsRoutes);
@@ -382,18 +411,6 @@ const registerApiRoutes = (basePath) => {
   app.use(`${basePath}/code`, compilerRoutes);
   app.use(`${basePath}/notifications`, notificationRoutes);
 
-  // New backup/restore APIs are intentionally canonical and v1-only. Legacy local-file
-  // endpoints remain mounted above only as a temporary migration compatibility path.
-  if (basePath === '/api/v1') {
-    app.use(`${basePath}/super-admin/backups`, superAdminBackupsRouter);
-    app.use(`${basePath}/tenant-admin/backups`, tenantAdminBackupsRouter);
-    app.use(`${basePath}/super-admin/backup-schedules`, superAdminBackupSchedulesRouter);
-    app.use(`${basePath}/tenant-admin/backup-schedules`, tenantAdminBackupSchedulesRouter);
-    app.use(`${basePath}/super-admin/restores`, superAdminRestoresRouter);
-    app.use(`${basePath}/tenant-admin/restores`, tenantAdminRestoresRouter);
-    app.use(`${basePath}/super-admin/backup-storage-settings`, backupStorageSettingsRouter);
-    app.use(`${basePath}/jobs`, backupJobsRouter);
-  }
 };
 
 API_BASE_PATHS.forEach(registerApiRoutes);
@@ -440,6 +457,69 @@ const startHttpServer = () =>
     server.once('error', reject);
   });
 
+// Non-fatal boot-time report of the Redis / BullMQ state so a missing or
+// unreachable Redis is obvious at startup instead of surfacing later as an
+// opaque timeout on the first question-generation request. Never prints the
+// Redis URL, its password, or any provider credential.
+const logQueueInfrastructureDiagnostic = async () => {
+  const mode = getQueueMode();
+  const target = describeRedisTarget();
+
+  if (!isRedisConfigured()) {
+    if (mode === QUEUE_MODE.UNAVAILABLE) {
+      logger.error({ evt: 'redis', mode }, 'Redis: NOT CONFIGURED — durable queues UNAVAILABLE. Set REDIS_URL (required in production).');
+    } else {
+      logger.warn(
+        { evt: 'redis', mode },
+        'Redis: NOT CONFIGURED — question generation & content ingestion run IN-PROCESS (development fallback). '
+          + 'Set REDIS_URL=redis://127.0.0.1:6379 and run `npm run knowledge:worker` to use BullMQ. See docs/LOCAL_REDIS_DEVELOPMENT.md',
+      );
+    }
+    return;
+  }
+
+  const ping = await pingRedis();
+  if (!ping.ok) {
+    logger.error(
+      { evt: 'redis', host: target.host, port: target.port, reason: ping.reason },
+      `Redis: UNAVAILABLE at ${target.host}:${target.port} — ${ping.reason}. Queue-backed features will report "queue unavailable". Start Redis: brew services start redis`,
+    );
+    return;
+  }
+  logger.info(
+    { evt: 'redis', host: target.host, port: target.port, tls: target.tls, local: isLocalRedisTarget(), latencyMs: ping.latencyMs },
+    `Redis: CONNECTED (host ${target.host}, port ${target.port}${target.tls ? ', TLS' : ''}${isLocalRedisTarget() ? ', local dev' : ''})`,
+  );
+
+  try {
+    const health = await getQueueHealth();
+    if (health.status === 'HEALTHY') {
+      const c = health.counts || {};
+      logger.info(
+        { evt: 'queue', queue: 'xamigo-knowledge-jobs', mode, ...c },
+        `Question generation queue: AVAILABLE (pending ${c.pending || 0}, active ${c.active || 0}, failed ${c.failed || 0})`,
+      );
+      logger.info({ evt: 'queue' }, 'Question generation worker: configuration ready — run `npm run knowledge:worker` in a separate terminal to process jobs');
+      if (String(process.env.XAMIGO_SMALL_HOST_COLOCATED_WORKLOADS || '').toLowerCase() === 'true') {
+        logger.warn(
+          {
+            evt: 'capacity',
+            generationJobConcurrency: Number(process.env.GENERATION_JOB_CONCURRENCY || 2),
+            generationShardConcurrency: Number(process.env.GENERATION_SHARD_CONCURRENCY_PER_JOB || 2),
+            globalGenerationConcurrency: Number(process.env.GLOBAL_AI_GENERATION_CONCURRENCY || 3),
+            ingestionConcurrency: Number(process.env.CONTENT_INGESTION_CONCURRENCY || 1),
+          },
+          'Small-host topology: API, Redis and workers are co-located. Keep ingestion at 1, retain bounded generation concurrency, and monitor CPU/RSS/queue wait before increasing limits.',
+        );
+      }
+    } else {
+      logger.warn({ evt: 'queue', mode, status: health.status }, `Question generation queue: ${health.status}${health.reason ? ` — ${health.reason}` : ''}`);
+    }
+  } catch (error) {
+    logger.warn({ evt: 'queue', err: error }, 'Question generation queue: status check failed');
+  }
+};
+
 // Start server
 const startServer = async () => {
   try {
@@ -447,8 +527,13 @@ const startServer = async () => {
     await bootstrapAiConfig();
     await refreshBackupConfiguration();
     await startHttpServer();
+    await logQueueInfrastructureDiagnostic().catch((error) => logger.warn({ evt: 'redis', err: error }, 'Queue infrastructure diagnostic failed'));
     queueExistingExamPackageBackfillOnStartup();
     startSubscriptionExpiryScheduler();
+    // On-demand workers are usually stopped, so the API also marks
+    // answer scripts whose processing went quiet. Production only: a local
+    // server may point at shared data.
+    if (config.nodeEnv === 'production' && isRedisConfigured()) startAnswerScriptStaleSweep();
     if (!getBackupConfiguration().enabled) {
       startAutoTenantBackupScheduler();
       startIncrementalBackupScheduler();
@@ -456,21 +541,44 @@ const startServer = async () => {
       console.log('[backup] Legacy local-disk backup schedulers are disabled; use the dedicated backup worker.');
     }
     const lanIp = resolveLanIp();
-    console.log(`LAN URL: http://${lanIp || '127.0.0.1'}:${config.port}`);
-    console.log(`Bound host: ${config.host}`);
-    console.log(`Preferred mobile URL: http://${lanIp || 'YOUR_LAN_IP'}:${config.port}/api`);
-    console.log(`🚀 Server running on http://localhost:${config.port}`);
-    console.log(`📊 Environment: ${config.nodeEnv}`);
+    logServerBanner({
+      port: config.port,
+      url: `http://localhost:${config.port}`,
+      apiUrl: `http://localhost:${config.port}/api`,
+      lanUrl: lanIp ? `http://${lanIp}:${config.port}/api` : '',
+      nodeVersion: process.version,
+    });
   } catch (error) {
     if (error?.code === 'EADDRINUSE') {
-      console.error(
-        `❌ Port ${config.port} is already in use. Stop the existing process or set a different PORT in .env.`,
+      logger.fatal(
+        { evt: 'startup', err: error, port: config.port },
+        `Port ${config.port} is already in use — stop the running process or set a different PORT in .env`,
       );
+    } else {
+      logger.fatal({ evt: 'startup', err: error }, 'Server failed to start');
     }
-    console.error('Failed to start server:', error);
     process.exit(1);
   }
 };
+
+// ── Process-level safety nets ───────────────────────────────────────────────
+let shuttingDown = false;
+const gracefulShutdown = (signal) => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  logShutdown(signal);
+  // Give in-flight logs/handlers a beat, then exit.
+  setTimeout(() => process.exit(0), 250).unref();
+};
+['SIGTERM', 'SIGINT'].forEach((signal) => process.on(signal, () => gracefulShutdown(signal)));
+
+process.on('unhandledRejection', (reason) => {
+  logger.error({ evt: 'process', err: reason instanceof Error ? reason : undefined, reason: reason instanceof Error ? undefined : reason }, '🧨 Unhandled promise rejection');
+});
+process.on('uncaughtException', (error) => {
+  logger.fatal({ evt: 'process', err: error }, '🧨 Uncaught exception — exiting');
+  setTimeout(() => process.exit(1), 250).unref();
+});
 
 startServer();
 

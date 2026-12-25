@@ -7,7 +7,7 @@ import {
 } from '../models/academic/index.js';
 
 // Non-destructive migration from the generic AcademicEntity collection into
-// the explicit domain models — see docs/XAMIGO_V2_ARCHITECTURE_CONVERGENCE_MAP.md
+// the explicit domain models — see DOCS/architecture/XAMIGO_V2_ARCHITECTURE_CONVERGENCE_MAP.md
 // Part 1 / "MIGRATION FROM AcademicEntity". AcademicEntity is never
 // modified or deleted by this script, in either mode.
 //

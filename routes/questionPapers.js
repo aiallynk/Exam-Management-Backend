@@ -18,6 +18,16 @@ router.get('/:examId/question-papers', requireAuth, requireTenant, enforceTenant
     if (!exam) {
       return res.status(404).json({ error: 'Exam not found' });
     }
+
+    // Tenant safety guard
+    if (
+      req.user?.tenantId &&
+      exam.tenantId &&
+      String(req.user.tenantId) !== String(exam.tenantId)
+    ) {
+      return res.status(403).json({ error: 'Forbidden - Exam belongs to different tenant' });
+    }
+
     if (!hasRole(req.user, 'TENANT_ADMIN') && !await canOperateExam(req.user, exam)) {
       return res.status(403).json({ error: 'This assessment is outside your assigned or owned scope.' });
     }

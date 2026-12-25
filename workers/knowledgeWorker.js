@@ -2,6 +2,7 @@ import { connect } from '../utils/db.js';
 import { bootstrapAiConfig } from '../services/aiEngine/aiConfigService.js';
 import { createKnowledgeWorker, stopKnowledgeWorker } from '../services/jobs/knowledgeWorkerService.js';
 import { getQueueMode, QUEUE_MODE } from '../services/jobs/jobDispatcherService.js';
+import { installGracefulStop } from '../utils/workerLifecycle.js';
 
 const start = async () => {
   const mode = getQueueMode();
@@ -9,15 +10,10 @@ const start = async () => {
     console.error('[knowledge-worker] REDIS_URL is required. Current mode:', mode);
     process.exit(1);
   }
-  await connect();
+  await connect({ seed: false });
   await bootstrapAiConfig();
   const worker = createKnowledgeWorker();
-  const stop = async () => {
-    await stopKnowledgeWorker(worker);
-    process.exit(0);
-  };
-  process.once('SIGTERM', stop);
-  process.once('SIGINT', stop);
+  installGracefulStop('knowledge-worker', () => stopKnowledgeWorker(worker));
   console.log('[knowledge-worker] started');
 };
 

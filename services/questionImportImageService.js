@@ -158,7 +158,7 @@ const dedupeArtifacts = (artifacts) => {
 };
 
 const makeImportSessionId = () =>
-  `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  `${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
 
 const isSupportedImageExt = (extension) =>
   SUPPORTED_IMAGE_EXTENSIONS.has(String(extension || '').toLowerCase());
@@ -1317,7 +1317,7 @@ const extractPdfArtifactsWithPython = async (pdfBuffer, extractionErrors) => {
 
   const workingDir = path.join(
     os.tmpdir(),
-    `question-import-pdf-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    `question-import-pdf-${Date.now()}-${crypto.randomBytes(5).toString('hex')}`
   );
   const sourceFilePath = path.join(workingDir, 'source.pdf');
   const scriptPath = path.join(__dirname, 'extract_pdf_images.py');
@@ -1697,7 +1697,7 @@ export const createGeneratedQuestionImage = async ({
   const safeExamId = sanitizeString(examId);
   const safeQuestionId =
     sanitizeString(questionId) ||
-    `generated-question-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    `generated-question-${Date.now()}-${crypto.randomBytes(5).toString('hex')}`;
   const requestedType = sanitizeString(diagramType).toLowerCase();
   const normalizedDiagramType =
     requestedType || detectDiagramType(questionText);

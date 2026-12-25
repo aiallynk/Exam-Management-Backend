@@ -1,5 +1,6 @@
 import express from 'express';
 import multer from 'multer';
+import path from 'path';
 import { requireAuth } from '../middleware/auth.js';
 import { requireRole } from '../middleware/roles.js';
 import { requireTenant } from '../middleware/multiTenant.js';
@@ -14,10 +15,20 @@ import {
 } from '../services/answerKeyService.js';
 import { auditLog, AUDIT_ACTIONS } from '../middleware/audit.js';
 
+// services/answerKeyService.js only branches on .xlsx/.xls/.csv/.pdf
+// (parseExcelAnswerKey/parseCSVAnswerKey/parsePDFAnswerKey) — matching that
+// allowlist here so an unsupported type is rejected at the multer layer
+// instead of relying entirely on downstream parsing to reject bad input.
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
     fileSize: 10 * 1024 * 1024, // 10MB
+  },
+  fileFilter: (req, file, cb) => {
+    const allowed = ['.xlsx', '.xls', '.csv', '.pdf'];
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    if (allowed.includes(ext)) return cb(null, true);
+    cb(new Error('Invalid file type. Allowed: XLSX, XLS, CSV, PDF'));
   },
 });
 

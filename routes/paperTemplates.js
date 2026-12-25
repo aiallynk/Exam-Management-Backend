@@ -35,7 +35,20 @@ const router = express.Router();
 const canGovern = [requireAuth, requireTenant, requireRole('TENANT_ADMIN', 'ACADEMIC_ADMIN')];
 const canConsume = [requireAuth, requireTenant, requireRole('TENANT_ADMIN', 'ACADEMIC_ADMIN', 'EXAM_CREATOR', 'TEACHER')];
 
-const logoUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 4 * 1024 * 1024 } });
+// Matches the allowlist services/organizationBrandingService.js already
+// enforces post-upload (lines 85-86, 131-132) — added here too so an
+// unsupported type is rejected before the file is even buffered, not just
+// after.
+const LOGO_ALLOWED_EXTENSIONS = ['.png', '.jpg', '.jpeg', '.svg', '.webp'];
+const logoUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 4 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    const ext = (file.originalname || '').match(/\.[^.]+$/)?.[0]?.toLowerCase() || '';
+    if (LOGO_ALLOWED_EXTENSIONS.includes(ext)) return cb(null, true);
+    cb(new Error('Logo must be PNG, JPG, SVG or WEBP.'));
+  },
+});
 
 const respondError = (res, next, error) => {
   if (error instanceof PaperTemplateError || error instanceof BrandingError) {

@@ -22,10 +22,13 @@ export function addToBlacklist(token, expiresInSeconds) {
   const expiresAt = Date.now() + (expiresInSeconds * 1000);
   blacklist.set(token, expiresAt);
   
-  // Schedule cleanup after expiry (with some buffer)
+  // Schedule cleanup after expiry (with some buffer). unref() so this
+  // housekeeping timer never keeps a short-lived process (script/test/
+  // serverless invocation) alive on its own; a running server has the HTTP
+  // listener for that.
   setTimeout(() => {
     blacklist.delete(token);
-  }, expiresInSeconds * 1000 + 1000); // 1 second buffer
+  }, expiresInSeconds * 1000 + 1000).unref(); // 1 second buffer
 }
 
 /**
@@ -78,6 +81,8 @@ export function getBlacklistSize() {
   return blacklist.size;
 }
 
-// Clean up expired tokens every hour
-setInterval(cleanupExpiredTokens, 60 * 60 * 1000);
+// Clean up expired tokens every hour. unref() so this housekeeping timer
+// never keeps a short-lived process (script/test/serverless invocation)
+// alive on its own; a running server has the HTTP listener for that.
+setInterval(cleanupExpiredTokens, 60 * 60 * 1000).unref();
 

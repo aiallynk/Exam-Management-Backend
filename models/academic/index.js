@@ -1,5 +1,5 @@
 // Barrel export for the explicit academic domain models — see
-// docs/XAMIGO_V2_ARCHITECTURE_CONVERGENCE_MAP.md. These replace the generic
+// DOCS/architecture/XAMIGO_V2_ARCHITECTURE_CONVERGENCE_MAP.md. These replace the generic
 // AcademicEntity collection for all new writes.
 export { default as OrganizationUnit } from './OrganizationUnit.js';
 export { default as AcademicSession } from './AcademicSession.js';

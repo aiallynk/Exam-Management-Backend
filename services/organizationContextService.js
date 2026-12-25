@@ -84,9 +84,28 @@ const resolveRoleDerivedScope = async (user) => {
     const offeringScope = hasRole(user, 'TEACHER')
       ? { facultyUserId: user._id }
       : { assessmentCreatorUserIds: user._id };
-    const offerings = await CourseOffering.find({ tenantId, ...offeringScope, status: 'ACTIVE' })
-      .select('organizationUnitId')
-      .lean();
+    const roots = explicitOrganizationUnitIds(user);
+    // A location-less legacy account is intentionally not given a fallback
+    // navigation scope from its assignments. Repair it with an explicit home
+    // or delegated location after reviewing the diagnostic report.
+    const activeRoots = roots.length
+      ? await OrganizationUnit.find({ tenantId, _id: { $in: roots }, status: 'ACTIVE' }).select('_id').lean()
+      : [];
+    const expanded = activeRoots.length
+      ? await expandOrganizationUnits(tenantId, activeRoots.map((unit) => unit._id))
+      : [];
+    const activeUnits = expanded.length
+      ? await OrganizationUnit.find({ tenantId, _id: { $in: expanded }, status: 'ACTIVE' }).select('_id').lean()
+      : [];
+    const authorizedOrganizationUnitIds = uniqueIds(activeUnits.map((unit) => unit._id));
+    const offerings = authorizedOrganizationUnitIds.length
+      ? await CourseOffering.find({
+        tenantId,
+        ...offeringScope,
+        status: 'ACTIVE',
+        organizationUnitId: { $in: authorizedOrganizationUnitIds },
+      }).select('organizationUnitId').lean()
+      : [];
     return { all: false, unitIds: uniqueIds(offerings.map((item) => item.organizationUnitId)) };
   }
   return { all: false, unitIds: [] };
@@ -94,7 +113,7 @@ const resolveRoleDerivedScope = async (user) => {
 
 const explicitOrganizationUnitIds = (user) => uniqueIds([
   user.primaryOrganizationUnitId,
-  ...(Array.isArray(user.organizationUnitAccess) ? user.organizationUnitAccess.map((entry) => entry?.organizationUnitId) : []),
+  ...(Array.isArray(user.organizationUnitAccess) ? user.organizationUnitAccess.map((entry) => entry?.organizationUnitId || entry) : []),
 ]);
 
 /**

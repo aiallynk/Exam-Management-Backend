@@ -3,6 +3,7 @@ import mongoose from 'mongoose';
 import { requireAuth } from '../middleware/auth.js';
 import { requireRole } from '../middleware/roles.js';
 import { body, validationResult } from 'express-validator';
+import { validateStringQueryParams } from '../middleware/validation.js';
 import Tenant from '../models/Tenant.js';
 import User from '../models/User.js';
 import Exam from '../models/Exam.js';
@@ -14,9 +15,10 @@ import SubTenant from '../models/SubTenant.js';
 import SystemConfig from '../models/SystemConfig.js';
 import TenantFeatureBilling from '../models/TenantFeatureBilling.js';
 import CreditRequest from '../models/CreditRequest.js';
+import { OrganizationUnit } from '../models/academic/index.js';
 import { validatePasswordStrength, generateSecurePassword } from '../utils/passwordValidator.js';
-import { createTenantUser, addRole, removeRole, assertEvaluatorRoleAllowed, UserRoleError } from '../services/userRoleService.js';
-import { resolveTargetLocationForUserCreation, UserProvisioningScopeError } from '../services/userProvisioningScopeService.js';
+import { createTenantUser, addRole, removeRole, assertEvaluatorRoleAllowed, UserRoleError, validateUserRoleCompatibility, requiresHomeOperationalLocation } from '../services/userRoleService.js';
+import { resolveTargetLocationForUserCreation, assertHomeLocationTransferCompatible, UserProvisioningScopeError } from '../services/userProvisioningScopeService.js';
 import { AUDIT_ACTIONS } from '../middleware/audit.js';
 import { logAuditEvent } from '../utils/auditLogger.js';
 import { checkTenantLimits } from '../middleware/planLimits.js';
@@ -125,7 +127,10 @@ router.put(
 );
 
 const BULK_IMPORT_MAX_ROWS = 500;
-const BULK_IMPORT_ALLOWED_ROLES = new Set(['EXAM_CREATOR', 'CANDIDATE']);
+// Candidate imports belong to the section/enrollment bulk flow, where the
+// parent academic context can be derived. This staff import intentionally
+// accepts only creators and requires a human-readable home Location.
+const BULK_IMPORT_ALLOWED_ROLES = new Set(['EXAM_CREATOR']);
 const BULK_IMPORT_EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const BULK_IMPORT_ROLE_LIMITS = Object.freeze({
   EXAM_CREATOR: FREE_TRIAL_LIMITS.maxExamCreators,
@@ -568,16 +573,10 @@ const normalizeBulkImportRow = (row) => {
   const password = toTrimmedString(getBulkRowValue(row, 'Password'));
   const requestedRole = toTrimmedString(getBulkRowValue(row, 'Role')).toUpperCase();
   const normalizedRole = requestedRole.replace(/[\s-]+/g, '_');
-  const role = normalizedRole || 'CANDIDATE';
+  const role = normalizedRole || 'EXAM_CREATOR';
+  const locationName = toTrimmedString(getBulkRowValue(row, 'Location'));
 
-  const academicProfile = normalizeCandidateAcademicProfile({
-    rollNumber: getBulkRowValue(row, 'Roll Number') || getBulkRowValue(row, 'Roll No'),
-    grade: getBulkRowValue(row, 'Grade'),
-    section: getBulkRowValue(row, 'Section') || getBulkRowValue(row, 'Division') || getBulkRowValue(row, 'Class'),
-    externalStudentId: getBulkRowValue(row, 'Student ID') || getBulkRowValue(row, 'External Student ID'),
-  });
-
-  return { name, email, password, role, academicProfile };
+  return { name, email, password, role, locationName, primaryOrganizationUnitId: null };
 };
 
 const ensureTenantAdminBulkAccess = (req, res) => {
@@ -683,7 +682,7 @@ const toPreviewRow = (preparedRow) => ({
     name: preparedRow.name,
     email: preparedRow.email,
     role: preparedRow.role,
-    academicProfile: preparedRow.academicProfile,
+    locationName: preparedRow.locationName,
   },
   errors: preparedRow.errors,
   warning: preparedRow.warning,
@@ -730,6 +729,19 @@ const prepareBulkImportRows = async (rows, req) => {
   const existingEmailSet = new Set(
     existingUsers.map((user) => toTrimmedString(user.email).toLowerCase()).filter(Boolean)
   );
+  const requestedLocationNames = [...new Set(preparedRows.map((row) => row.locationName).filter(Boolean))];
+  const activeLocations = requestedLocationNames.length
+    ? await OrganizationUnit.find({
+      tenantId: req.user.tenantId,
+      status: 'ACTIVE',
+      name: { $in: requestedLocationNames.map((name) => new RegExp(`^${escapeRegExp(name)}$`, 'i')) },
+    }).select('_id name').lean()
+    : [];
+  const locationsByName = new Map();
+  activeLocations.forEach((location) => {
+    const key = String(location.name || '').trim().toLowerCase();
+    locationsByName.set(key, [...(locationsByName.get(key) || []), location]);
+  });
 
   for (const row of preparedRows) {
     if (!row.name) {
@@ -749,11 +761,20 @@ const prepareBulkImportRows = async (rows, req) => {
     }
 
     if (!BULK_IMPORT_ALLOWED_ROLES.has(row.role)) {
-      row.errors.push('Role must be EXAM_CREATOR or CANDIDATE.');
+      row.errors.push('This import creates only Exam Creators. Import candidates from a section roster so Enrollment can be created at the same time.');
     }
-    if (
-      false
-    ) {}
+    if (!row.locationName) {
+      row.errors.push('Location is required for Exam Creator accounts.');
+    } else {
+      const matches = locationsByName.get(row.locationName.toLowerCase()) || [];
+      if (matches.length !== 1) {
+        row.errors.push(matches.length
+          ? `Location "${row.locationName}" is ambiguous. Use a unique active location name.`
+          : `Location "${row.locationName}" is not an active location in this tenant.`);
+      } else {
+        row.primaryOrganizationUnitId = matches[0]._id;
+      }
+    }
 
     if (row.errors.length > 0) {
       row.status = 'invalid';
@@ -1728,7 +1749,7 @@ router.delete('/sub-tenants/:subTenantId', requireMultiTenantFeature, async (req
  */
 
 // List all users in tenant
-router.get('/users', async (req, res, next) => {
+router.get('/users', validateStringQueryParams('role', 'status', 'search', 'subTenantId'), async (req, res, next) => {
   try {
     const { page = 1, limit = 20, role, status, search, subTenantId } = req.query;
     const skip = (parseInt(page) - 1) * parseInt(limit);
@@ -1777,9 +1798,8 @@ router.get('/users/bulk-import/template', (req, res) => {
   if (!ensureTenantAdminBulkAccess(req, res)) return;
 
   const templateRows = [
-    'Name,Email,Password,Role,Roll Number,Grade,Section,Student ID',
-    'Aarav Sharma,aarav.sharma@example.com,Test@12345,CANDIDATE,17,10,A,STU-17',
-    'Neha Singh,neha.singh@example.com,Test@12345,EXAM_CREATOR,,,,',
+    'Name,Email,Password,Role,Location',
+    'Neha Singh,neha.singh@example.com,Test@12345,EXAM_CREATOR,Nashik',
   ];
 
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
@@ -1835,17 +1855,17 @@ router.post('/users/bulk-import', async (req, res, next) => {
       if (row.status !== 'valid') continue;
 
       try {
-        const user = new User({
+        const user = await createTenantUser({
           name: row.name,
           email: row.email,
           password: row.password,
           role: row.role,
+          roles: [row.role],
           tenantId: req.user.tenantId,
           status: 'ACTIVE',
-          ...(row.role === 'CANDIDATE' ? { academicProfile: row.academicProfile } : {}),
+          actorId: req.user._id,
+          primaryOrganizationUnitId: row.primaryOrganizationUnitId,
         });
-
-        await user.save();
         totalImported += 1;
 
         logAuditEvent(AUDIT_ACTIONS.USER_CREATED, {
@@ -1941,6 +1961,25 @@ router.post(
       }
 
       const { name, email, password, role, roles, mobile, subTenantId, accessExpiresAt, academicProfile, academicAdminScope, primaryOrganizationUnitId, organizationUnitAccess } = req.body;
+      let requestedRoles;
+      try {
+        requestedRoles = validateUserRoleCompatibility({ role, roles });
+      } catch (roleError) {
+        if (roleError?.status) return res.status(roleError.status).json({ error: roleError.message, code: roleError.code });
+        throw roleError;
+      }
+      if (requestedRoles.includes('CANDIDATE')) {
+        return res.status(422).json({
+          error: 'Create candidates from a section roster or enrollment bulk import so their academic placement is created at the same time.',
+          code: 'CANDIDATE_ENROLLMENT_REQUIRED',
+        });
+      }
+      if (Array.isArray(organizationUnitAccess) && organizationUnitAccess.length) {
+        return res.status(422).json({
+          error: 'Additional organization access is not part of normal user creation. Create the account with one home location; use an explicit delegation or transfer workflow for exceptional access.',
+          code: 'DELEGATED_ACCESS_REQUIRES_EXPLICIT_WORKFLOW',
+        });
+      }
 
       let resolvedSubTenantId = null;
       if (subTenantId !== undefined) {
@@ -1982,7 +2021,7 @@ router.post(
         // client-selected location IS honored here, but it is now validated
         // against the canonical resolver (an ACTIVE unit belonging to this
         // tenant) instead of only regex-shape-checked as before.
-        if (primaryOrganizationUnitId) {
+        if (requiresHomeOperationalLocation(requestedRoles)) {
           const resolved = await resolveTargetLocationForUserCreation({
             actor: req.user,
             requestedLocationId: primaryOrganizationUnitId,
@@ -2002,15 +2041,9 @@ router.post(
           subTenantId: resolvedSubTenantId,
           actorId: req.user._id,
           evaluatorAccess: (roles || [role]).includes('EVALUATOR') ? { accessExpiresAt: accessExpiresAt || null } : undefined,
-          academicProfile: (roles || [role]).includes('CANDIDATE') ? academicProfile : undefined,
+          academicProfile: requestedRoles.includes('CANDIDATE') ? academicProfile : undefined,
           academicAdminScope,
           primaryOrganizationUnitId: resolvedLocationId,
-          organizationUnitAccess: Array.isArray(organizationUnitAccess)
-            ? organizationUnitAccess.map((entry) => ({
-              organizationUnitId: entry?.organizationUnitId || entry,
-              grantedBy: req.user._id,
-            })).filter((entry) => entry.organizationUnitId)
-            : undefined,
         });
       } catch (roleError) {
         if (roleError instanceof UserProvisioningScopeError) {
@@ -2117,10 +2150,19 @@ router.put(
         ? Array.from(new Set(roles.map((value) => String(value || '').trim().toUpperCase())))
         : null;
       const nextPrimaryRole = role || user.role;
-      if (requestedRoles && !requestedRoles.includes(nextPrimaryRole)) {
-        return res.status(422).json({ error: 'The primary role must also be included in roles.' });
-      }
       const nextRoles = requestedRoles || Array.from(new Set([...(user.roles || [user.role]), nextPrimaryRole]));
+      try {
+        validateUserRoleCompatibility({ role: nextPrimaryRole, roles: nextRoles });
+      } catch (roleError) {
+        if (roleError?.status) return res.status(roleError.status).json({ error: roleError.message, code: roleError.code });
+        throw roleError;
+      }
+      if (Array.isArray(organizationUnitAccess) && organizationUnitAccess.length) {
+        return res.status(422).json({
+          error: 'Additional organization access cannot be changed from the normal user editor. Use an explicit delegation or transfer workflow for exceptional access.',
+          code: 'DELEGATED_ACCESS_REQUIRES_EXPLICIT_WORKFLOW',
+        });
+      }
       if (nextRoles.includes('ACADEMIC_ADMIN')) {
         const scope = academicAdminScope || user.academicAdminScope;
         if (scope?.wholeTenant !== true && !(scope?.organizationUnitIds || []).length && !(scope?.programIds || []).length) {
@@ -2161,17 +2203,29 @@ router.put(
         }
       }
       if (academicAdminScope !== undefined) user.academicAdminScope = academicAdminScope;
-      if (primaryOrganizationUnitId !== undefined) {
-        user.primaryOrganizationUnitId = primaryOrganizationUnitId || null;
-      }
-      if (organizationUnitAccess !== undefined) {
-        user.organizationUnitAccess = Array.isArray(organizationUnitAccess)
-          ? organizationUnitAccess.map((entry) => ({
-            organizationUnitId: entry?.organizationUnitId || entry,
-            grantedAt: entry?.grantedAt || new Date(),
-            grantedBy: entry?.grantedBy || req.user._id,
-          })).filter((entry) => entry.organizationUnitId)
-          : [];
+      if (requiresHomeOperationalLocation(nextRoles)) {
+        const requestedLocationId = primaryOrganizationUnitId !== undefined
+          ? primaryOrganizationUnitId
+          : user.primaryOrganizationUnitId;
+        try {
+          const resolved = await resolveTargetLocationForUserCreation({
+            actor: req.user,
+            requestedLocationId,
+          });
+          if (String(user.primaryOrganizationUnitId || '') !== String(resolved.locationId)) {
+            await assertHomeLocationTransferCompatible({ user, nextLocationId: resolved.locationId });
+          }
+          user.primaryOrganizationUnitId = resolved.locationId;
+        } catch (scopeError) {
+          if (scopeError instanceof UserProvisioningScopeError) {
+            return res.status(scopeError.status).json({ error: scopeError.message, code: scopeError.code });
+          }
+          throw scopeError;
+        }
+      } else if (primaryOrganizationUnitId !== undefined) {
+        // Candidate placement is Enrollment-owned; the generic editor does
+        // not create a competing User-level location source of truth.
+        user.primaryOrganizationUnitId = null;
       }
       if (status) user.status = status;
       if (mobile !== undefined) user.mobile = mobile;

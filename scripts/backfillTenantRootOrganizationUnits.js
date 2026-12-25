@@ -7,7 +7,7 @@ import { OrganizationUnit } from '../models/academic/index.js';
 // created before routes/superAdmin.js's POST /tenants started provisioning
 // a root OrganizationUnit alongside the Tenant have no root at all, so
 // their Organization Structure page has nothing to show and their Tenant
-// Admin cannot add children (see docs/XAMIGO_TENANT_ADMIN_IA_UI_CORRECTION.md).
+// Admin cannot add children (see DOCS/reference/XAMIGO_TENANT_ADMIN_IA_UI_CORRECTION.md).
 //
 // Purely additive: creates one new OrganizationUnit per Tenant that has
 // none, and sets that Tenant's previously-null rootOrganizationUnitId. It

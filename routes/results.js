@@ -8,6 +8,7 @@ import { requireAuth } from '../middleware/auth.js';
 import { requireTenant, enforceTenantBoundaries } from '../middleware/multiTenant.js';
 import { hasExamPermission } from '../middleware/examPermissions.js';
 import { isExamResultsReleased, canCandidateViewScore } from '../utils/resultVisibility.js';
+import { hasAnyRole } from '../utils/userRoles.js';
 
 const router = express.Router();
 const PRIVILEGED_ROLES = new Set(['SUPER_ADMIN', 'TENANT_ADMIN', 'EXAM_CREATOR']);
@@ -52,7 +53,7 @@ router.get(
     try {
       const { examId } = req.params;
       const limit = Math.max(parseInt(req.query.limit || '50', 10) || 50, 1);
-      const isPrivilegedUser = PRIVILEGED_ROLES.has(req.user.role);
+      const isPrivilegedUser = hasAnyRole(req.user, [...PRIVILEGED_ROLES]);
 
       if (!/^[a-fA-F0-9]{24}$/.test(String(examId || ''))) {
         return res.status(400).json({ error: 'Invalid exam ID.' });
@@ -197,7 +198,7 @@ router.get('/', requireAuth, requireTenant, enforceTenantBoundaries, async (req,
     const skip = (parseInt(page) - 1) * parseInt(limit);
 
     const filter = { ...req.tenantFilter };
-    const isPrivilegedUser = PRIVILEGED_ROLES.has(req.user.role);
+    const isPrivilegedUser = hasAnyRole(req.user, [...PRIVILEGED_ROLES]);
 
     if (examId) filter.examId = examId;
     if (sessionId) filter.sessionId = sessionId;

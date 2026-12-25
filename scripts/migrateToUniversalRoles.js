@@ -62,6 +62,7 @@ async function migrateUserRoles() {
       
       // Map to universal role
       user.role = universalRole;
+      user.roles = [universalRole];
       await user.save();
       migrated++;
     }
@@ -244,4 +245,3 @@ if (import.meta.url === `file://${process.argv[1]}`) {
 }
 
 export default runMigration;
-

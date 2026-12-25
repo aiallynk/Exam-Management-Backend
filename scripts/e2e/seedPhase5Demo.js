@@ -219,8 +219,24 @@ const seedSchoolTenant = async ({ superAdmin }) => {
 const seedIsolationTenant = async ({ superAdmin }) => {
   const { tenant, root } = await createTenant({ name: 'Phase 5 Isolation Tenant', code: 'PHASE5_TENANT_B', type: 'SCHOOL', rootType: 'SCHOOL_GROUP', rootName: 'Tenant B School Group', superAdmin });
   const tenantAdmin = await addUser({ email: 'phase5.tenant.b.admin@xamigo.test', name: 'Tenant Admin B', role: 'TENANT_ADMIN', roles: ['TENANT_ADMIN'], tenantId: tenant._id });
+  const creator = await addUser({ email: 'phase5.tenant.b.creator@xamigo.test', name: 'Tenant B Creator', role: 'EXAM_CREATOR', roles: ['EXAM_CREATOR'], tenantId: tenant._id });
   const candidate = await addUser({ email: 'phase5.tenant.b.candidate@xamigo.test', name: 'Tenant B Candidate', role: 'CANDIDATE', roles: ['CANDIDATE'], tenantId: tenant._id });
-  return { tenant, root, tenantAdmin, candidate };
+
+  // A minimal exam/session/attempt of its own, so Tenant B has real
+  // addressable resources for the reverse direction of the cross-tenant IDOR
+  // matrix (a Tenant A actor probing a Tenant B resource ID).
+  const exam = await Exam.create({ title: 'Tenant B Isolation Exam', duration: 30, deliveryMode: 'ONLINE', evaluationMode: 'MANUAL', assessmentPurpose: 'OF', assessmentType: 'QUIZ', tenantId: tenant._id, createdBy: creator._id, questionCount: 1, totalMarks: 5 });
+  const paper = await createPaper({ exam, creator, questions: [
+    { questionText: 'Tenant B isolation question', questionType: 'NUMBER', questionFormat: 'MCQ', correctAnswer: '1', points: 5, difficulty: 'EASY', category: 'Isolation' },
+  ] });
+  const session = await createActiveSession({ exam, paper: paper.paper, creator, suffix: 'TENANT-B' });
+  await ExamParticipant.create([
+    { examId: exam._id, userId: creator._id, examRole: 'CREATOR', tenantId: tenant._id, assignedBy: creator._id },
+    { examId: exam._id, userId: candidate._id, examRole: 'CANDIDATE', tenantId: tenant._id, assignedBy: creator._id },
+  ]);
+  const attempt = await ExamAttempt.create({ examId: exam._id, sessionId: session._id, questionPaperId: paper.paper._id, userId: candidate._id, tenantId: tenant._id, startTime: new Date(Date.now() - 20 * 60 * 1000), submittedAt: new Date(), submitTime: new Date(), isCompleted: true, scoreSummary: { totalScore: 5, maxScore: 5, percentage: 100, computedAt: new Date() } });
+
+  return { tenant, root, tenantAdmin, creator, candidate, exam, paper, session, attempt };
 };
 
 const seedUniversityTenant = async ({ superAdmin }) => {
@@ -254,12 +270,25 @@ export const seedPhase5Demo = async ({ uri = process.env.TEST_MONGODB_URI } = {}
 
   const result = {
     databaseName: target.databaseName,
-    credentials: Object.fromEntries(Object.entries(PHASE5_E2E_USERS).map(([role, email]) => [role, { email, password: PHASE5_E2E_PASSWORD }])),
+    credentials: {
+      ...Object.fromEntries(Object.entries(PHASE5_E2E_USERS).map(([role, email]) => [role, { email, password: PHASE5_E2E_PASSWORD }])),
+      // Tenant B ("Phase 5 Isolation Tenant") actors, for genuine cross-tenant
+      // IDOR tests: log in as one of these and call the API with a Tenant A
+      // resource ID (exposed below) — never the other way around, since
+      // Tenant B has no exam/attempt/question resources of its own seeded.
+      TENANT_B_ADMIN: { email: isolation.tenantAdmin.email, password: PHASE5_E2E_PASSWORD },
+      TENANT_B_CANDIDATE: { email: isolation.candidate.email, password: PHASE5_E2E_PASSWORD },
+    },
     ids: {
       tenantAId: String(school.tenant._id),
       candidateId: String(school.candidates[0]._id),
       tenantBId: String(isolation.tenant._id),
+      tenantBAdminId: String(isolation.tenantAdmin._id),
+      tenantBCandidateId: String(isolation.candidate._id),
       universityTenantId: String(university.tenant._id),
+      tenantBExamId: String(isolation.exam._id),
+      tenantBSessionId: String(isolation.session._id),
+      tenantBAttemptId: String(isolation.attempt._id),
       courseOfferingId: String(school.offeringA._id),
       otherTeacherCourseOfferingId: String(school.offeringB._id),
       otherTeacherAnswerScriptId: String(school.otherAnswerScript._id),
@@ -267,6 +296,7 @@ export const seedPhase5Demo = async ({ uri = process.env.TEST_MONGODB_URI } = {}
       unassignedAttemptId: String(school.unassignedAttempt._id),
       outOfScopeProgramId: String(school.outOfScopeProgram._id),
       ofExamId: String(school.examA._id),
+      ofSessionId: String(school.sessionA._id),
       ofAttemptId: String(school.reviewAttempt._id),
       finalizedDerivativeScriptId: String(school.finalizedDerivativeScript._id),
       ofQuestionPaperId: String(school.paperA.paper._id),

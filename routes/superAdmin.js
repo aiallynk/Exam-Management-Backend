@@ -9,6 +9,7 @@ import { requireAuth } from '../middleware/auth.js';
 import { requireRole } from '../middleware/roles.js';
 import { enforceTenantBoundaries } from '../middleware/multiTenant.js';
 import { body, validationResult } from 'express-validator';
+import { validateStringQueryParams } from '../middleware/validation.js';
 import { checkTenantLimits } from '../middleware/planLimits.js';
 import Tenant from '../models/Tenant.js';
 import { OrganizationUnit } from '../models/academic/index.js';
@@ -215,6 +216,7 @@ const LEGEND_CUSTOM_LIMIT_KEYS = Object.freeze([
   'maxImportFiles',
   'importQuestionsPerMonth',
   'maxCandidates',
+  'maxContextSourcesPerSet',
 ]);
 
 const PLAN_LIMIT_EDITABLE_KEYS = Object.freeze([
@@ -228,6 +230,7 @@ const PLAN_LIMIT_EDITABLE_KEYS = Object.freeze([
   'maxExamCreators',
   'maxCandidates',
   'maxQuestionsPerExam',
+  'maxContextSourcesPerSet',
 ]);
 
 const AI_TYPES_ALLOWED_ALIASES = Object.freeze({
@@ -413,6 +416,9 @@ const extractLegendCustomLimits = (input) => {
   }
   if (hasOwn(source, 'maxCandidates')) {
     result.maxCandidates = parseOptionalLimitValue(source.maxCandidates);
+  }
+  if (hasOwn(source, 'maxContextSourcesPerSet')) {
+    result.maxContextSourcesPerSet = parseOptionalLimitValue(source.maxContextSourcesPerSet);
   }
 
   // Canonicalize import question limit aliases to maxImportFiles for backward compatibility.
@@ -5519,7 +5525,7 @@ router.post(
     // logic and is unchanged). This is the root of the academic
     // organization hierarchy (models/academic/OrganizationUnit.js) that
     // this tenant's admin will build under — see the ownership model in
-    // docs/XAMIGO_TENANT_ADMIN_IA_UI_CORRECTION.md.
+    // DOCS/reference/XAMIGO_TENANT_ADMIN_IA_UI_CORRECTION.md.
     body('organizationType').isIn(['SCHOOL_GROUP', 'SCHOOL', 'UNIVERSITY', 'COLLEGE', 'INSTITUTE', 'TRAINING_ORGANIZATION', 'OTHER']).withMessage('Valid organization type is required'),
     body('organizationName').optional().trim().isLength({ max: 160 }).withMessage('organizationName must be 160 characters or fewer'),
     body('contactEmail').isEmail().normalizeEmail().withMessage('Valid email is required'),
@@ -6201,7 +6207,7 @@ router.delete('/tenants/:tenantId', async (req, res, next) => {
  */
 
 // List all users (with filters)
-router.get('/users', async (req, res, next) => {
+router.get('/users', validateStringQueryParams('tenantId', 'role', 'status', 'search'), async (req, res, next) => {
   try {
     const { page = 1, limit = 20, tenantId, role, status, search } = req.query;
     const skip = (parseInt(page) - 1) * parseInt(limit);
@@ -6288,6 +6294,13 @@ router.post(
       }
 
       const { name, email, password, role, tenantId, mobile } = req.body;
+
+      if (role !== 'TENANT_ADMIN') {
+        return res.status(422).json({
+          error: 'Super Admin user provisioning is limited to the initial Tenant Admin. Create location-based staff through Tenant Admin People and candidates through a section roster.',
+          code: 'CONTEXTUAL_USER_CREATION_REQUIRED',
+        });
+      }
 
       // Check if user exists
       const existing = await User.findOne({ email });
@@ -6420,6 +6433,13 @@ router.put(
 
       const { name, email, password, role, tenantId, status, mobile } = req.body;
 
+      if (role !== undefined && convertRole(role) !== 'TENANT_ADMIN') {
+        return res.status(422).json({
+          error: 'Super Admin cannot change an account into an operational staff or candidate persona. Use the tenant-scoped people or roster workflow.',
+          code: 'CONTEXTUAL_USER_ROLE_CHANGE_REQUIRED',
+        });
+      }
+
       if (name) user.name = name;
       if (email) {
         // Check if email conflicts
@@ -6436,6 +6456,7 @@ router.put(
         // Convert role if it's an old role, otherwise use the provided role
         const convertedRole = convertRole(role);
         user.role = convertedRole;
+        user.roles = [convertedRole];
       } else {
         // No role provided in request - check if current role needs conversion
         const currentRole = user.role;
@@ -6443,6 +6464,7 @@ router.put(
         if (convertedCurrentRole !== currentRole) {
           // User has an old role, convert it automatically
           user.role = convertedCurrentRole;
+          user.roles = [convertedCurrentRole];
         }
       }
       // Normalize empty strings to null

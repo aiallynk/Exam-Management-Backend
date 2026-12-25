@@ -5,10 +5,13 @@ import NoveltySignature from '../models/NoveltySignature.js';
 
 // Source-Grounded AI Question Generation — the novelty/anti-duplication
 // engine (master prompt §19-31). Enforces uniqueness in code, not prompt
-// wording, at three levels simultaneously:
+// wording through blocking exact/near signatures plus an advisory blueprint
+// fingerprint:
 //   - batch:   in-memory check within one generation call (createBatchNoveltyTracker)
 //   - tenant:  NoveltySignature rows with scope='TENANT' (tenantId set)
 //   - global:  NoveltySignature rows with scope='GLOBAL' (tenantId=null)
+//   - blueprint: diagnostic only; a shared topic/concept/answer family is not
+//     enough to reject an otherwise distinct question.
 //
 // PRIVACY: every signature is an HMAC-SHA256 digest keyed with a
 // server-only secret (NOVELTY_SIGNATURE_SECRET). A signature is not
@@ -199,8 +202,19 @@ export const probeNovelty = async ({ tenantId, question, blueprint }) => {
       orConditions.push({ scope, tenantId: scopedTenantId, layer: 'BLUEPRINT', signature: blueprintSignature });
     }
   }
-  const collision = await NoveltySignature.findOne({ $or: orConditions }).select('layer scope').lean();
-  return { likelyDuplicate: Boolean(collision), collision: collision || null };
+  const collisions = await NoveltySignature.find({ $or: orConditions }).select('layer scope').lean();
+  const priority = { EXACT: 0, NEAR: 1, BLUEPRINT: 2 };
+  const collision = [...collisions].sort(
+    (left, right) => (priority[left.layer] ?? 9) - (priority[right.layer] ?? 9)
+  )[0] || null;
+  // A blueprint is a useful diagnostic signal ("same concept may have been
+  // used"), not proof that two Mathematics questions are duplicates. Exact
+  // and lexical-near signatures remain the blocking, atomic layers.
+  return {
+    likelyDuplicate: ['EXACT', 'NEAR'].includes(String(collision?.layer || '')),
+    conceptualCollision: collision?.layer === 'BLUEPRINT',
+    collision: collision || null,
+  };
 };
 
 // Atomically claims every signature layer (exact, every near-duplicate
@@ -221,9 +235,8 @@ export const reserveNovelty = async ({ tenantId, question, blueprint, generation
     for (const band of nearBands) {
       attempts.push({ scope, tenantId: scopedTenantId, layer: 'NEAR', signature: band });
     }
-    if (blueprintSignature) {
-      attempts.push({ scope, tenantId: scopedTenantId, layer: 'BLUEPRINT', signature: blueprintSignature });
-    }
+    // Blueprint overlap alone is deliberately not reserved as a duplicate:
+    // same theorem/topic/answer family can support distinct questions.
   }
 
   const claimed = [];

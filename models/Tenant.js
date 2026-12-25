@@ -133,6 +133,16 @@ const TenantSchema = new mongoose.Schema(
           type: Number,
           default: null,
         },
+        // Source-Grounded AI generation: how many Content Library/context
+        // sources a single generation request may draw from. Platform
+        // default lives in config/sourceGroundedConfig.js
+        // (MAX_CONTEXT_SOURCES_PER_SET); null here means "use the platform
+        // default" — only a Super Admin can set a per-tenant override
+        // (routes/superAdmin.js PUT /subscriptions/tenants/:tenantId).
+        maxContextSourcesPerSet: {
+          type: Number,
+          default: null,
+        },
       },
       customFeatures: {
         type: mongoose.Schema.Types.Mixed,

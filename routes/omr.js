@@ -61,6 +61,16 @@ const SUPPORTED_PDF_EXTENSIONS = new Set(['.pdf']);
 const SUPPORTED_EXTENSIONS = new Set([...SUPPORTED_IMAGE_EXTENSIONS, ...SUPPORTED_PDF_EXTENSIONS]);
 const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
 const CANDIDATE_LIKE_ROLES = ['CANDIDATE', 'STUDENT', 'USER'];
+// Matches the legacy single `role` field OR the authoritative `roles[]`
+// array (Mongo's $in on an array field matches if any element is in the
+// list), so a multi-role user (e.g. primary EXAM_CREATOR who also holds
+// CANDIDATE) is still found by OMR roster/roll lookups.
+const candidateLikeRoleFilter = () => ({
+  $or: [
+    { role: { $in: CANDIDATE_LIKE_ROLES } },
+    { roles: { $in: CANDIDATE_LIKE_ROLES } },
+  ],
+});
 const EXAM_CODE_MIN_LENGTH = 4;
 const EXAM_CODE_MAX_LENGTH = 32;
 const EXAM_CODE_NUMERIC_MIN_LENGTH = 5;
@@ -1429,7 +1439,7 @@ const buildCandidateLookup = async (examId, tenantId = null) => {
     const fallbackCandidates = await User.find({
       tenantId,
       status: { $ne: 'INACTIVE' },
-      role: { $in: CANDIDATE_LIKE_ROLES },
+      ...candidateLikeRoleFilter(),
       _id: participantUserIds.size
         ? { $nin: Array.from(participantUserIds).filter(Boolean) }
         : { $exists: true },
@@ -1459,8 +1469,8 @@ const buildTenantCandidateLookup = async (tenantId) => {
 
   const candidates = await User.find({
     tenantId,
-    role: { $in: CANDIDATE_LIKE_ROLES },
     status: { $ne: 'INACTIVE' },
+    ...candidateLikeRoleFilter(),
   })
     .select('_id uniqueId email mobile name')
     .lean();
@@ -1486,9 +1496,8 @@ const resolveCandidateByRoll = async ({ tenantId, candidateRoll = '' }) => {
 
   const candidate = await User.findOne({
     tenantId,
-    role: { $in: CANDIDATE_LIKE_ROLES },
     status: { $ne: 'INACTIVE' },
-    $or: orFilters,
+    $and: [candidateLikeRoleFilter(), { $or: orFilters }],
   })
     .select('_id uniqueId email mobile name')
     .lean();
@@ -1603,7 +1612,7 @@ const resolveExamByIdentifier = async (identifierRaw, user = null) => {
   }
 
   // 3. Fallback to fuzzy mapping if the user context is provided (to narrow search)
-  if (!exam && identifier && user && user.tenantId) {
+  if (!exam && identifier && identifier.length <= EXAM_CODE_MAX_LENGTH && user && user.tenantId) {
     // Only search OMR exams within the user's tenant
     const omrExams = await Exam.find({ tenantId: user.tenantId }).select('_id uniqueId title examType tenantId createdBy');
 
@@ -1613,6 +1622,7 @@ const resolveExamByIdentifier = async (identifierRaw, user = null) => {
     for (const candidate of omrExams) {
       if (!candidate.uniqueId) continue;
       const candidateCode = normalizeExamIdentifier(candidate.uniqueId);
+      if (candidateCode.length > EXAM_CODE_MAX_LENGTH) continue;
       const distance = getLevenshteinDistance(identifier, candidateCode);
 
       // Allow up to 2 character differences (e.g. S vs 5, O vs 0, Q vs O)

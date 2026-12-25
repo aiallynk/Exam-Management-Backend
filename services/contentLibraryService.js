@@ -96,6 +96,7 @@ export const uploadContentLibraryFile = async (user, {
   libraryResourceId,
   batchId = null,
 }) => {
+  const startedAt = Date.now();
   const libraryFields = await resolveUploadMetadata(user, { contentType, visibility, academicScope, chapter, unit, topic });
   if (!isS3Configured()) {
     throw new ContentLibraryError(503, 'Content Library file storage is not configured on this deployment.', 'STORAGE_NOT_CONFIGURED');
@@ -151,6 +152,18 @@ export const uploadContentLibraryFile = async (user, {
       priorSourceId: prior._id,
     });
     if (cloned > 0) {
+      source.processingPerformance = {
+        sourceFetchMs: 0,
+        extractionMs: 0,
+        ocrMs: 0,
+        chunkingMs: 0,
+        embeddingMs: 0,
+        persistenceMs: Date.now() - startedAt,
+        totalMs: Date.now() - startedAt,
+        reusedIndex: true,
+        reusedFromSourceId: String(prior._id),
+        recordedAt: new Date(),
+      };
       return finalizeSourceSuccess(source, {
         extractedCharCount: prior.extractedCharCount || 0,
         chunkCount: cloned,
@@ -202,7 +215,7 @@ export const listContentLibrarySources = async (user, { contentType, status, upl
   }
 
   const docs = await ContextSource.find(filter)
-    .select('sourceType originalFilename sourceUrl status processingStage failureReason errorCode sourceProvider contentType visibility academicScope chapter unit topic chunkCount extractedCharCount originalObject createdBy createdAt processingJobId lastHeartbeatAt')
+    .select('sourceType originalFilename sourceUrl status processingStage failureReason errorCode sourceProvider contentType visibility academicScope chapter unit topic chunkCount extractedCharCount originalObject createdBy createdAt processingJobId lastHeartbeatAt detectedMetadata metadataEnrichedAt processingPerformance')
     .sort({ createdAt: -1 })
     .limit(500)
     .populate('createdBy', 'name email')

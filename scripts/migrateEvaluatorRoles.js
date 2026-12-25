@@ -114,7 +114,6 @@ async function run() {
           continue;
         }
 
-        currentRoles.add('EVALUATOR');
         const entry = {
           userId: String(user._id),
           email: user.email,
@@ -127,13 +126,19 @@ async function run() {
 
         if (user.role === 'CANDIDATE') {
           entry.reason = attemptCount > 0
-            ? 'has genuine candidate attempt history — kept CANDIDATE as primary, added EVALUATOR'
-            : 'evaluatorAccess enabled but no examiner assignment evidence yet — ambiguous, kept CANDIDATE as primary, added EVALUATOR, flagged for admin review';
+            ? 'has genuine candidate attempt history — candidate/evaluator role combination is invalid and requires separate staff account or explicit role replacement'
+            : 'evaluatorAccess enabled but no examiner assignment evidence yet — candidate/evaluator role combination is invalid and requires manual review';
           report.ambiguousUsers.push(entry);
-        } else {
-          entry.reason = `existing ${user.role} granted additional EVALUATOR capability`;
-          report.usersGivenAdditionalEvaluatorRole.push(entry);
+          // Never manufacture CANDIDATE + EVALUATOR. A later explicit,
+          // audited decision may replace the candidate role or create a
+          // separate staff account; this migration is intentionally report-only.
+          continue;
         }
+
+        currentRoles.add('EVALUATOR');
+        entry.newRoles = Array.from(currentRoles);
+        entry.reason = `existing ${user.role} granted additional EVALUATOR capability`;
+        report.usersGivenAdditionalEvaluatorRole.push(entry);
 
         if (APPLY) {
           user.roles = Array.from(currentRoles);

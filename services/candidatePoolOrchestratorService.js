@@ -1,9 +1,15 @@
 import sourceGroundedConfig from '../config/sourceGroundedConfig.js';
 import { generateGroundedCandidates } from './groundedGenerationService.js';
-import { isQuestionGrounded } from './groundingValidatorService.js';
+import {
+  isQuestionGrounded,
+  resolveGroundingMode,
+  assessGroundingConfidence,
+  GROUNDING_MODES,
+} from './groundingValidatorService.js';
 import { createBatchNoveltyTracker, probeNovelty, reserveNovelty } from './noveltyService.js';
 import { evaluateQuestionRepeatPolicy, REPEAT_POLICIES, recordQuestionIntelligenceSignal, SIGNAL_TYPES, classifyRepeatRelationship } from './questionMemoryService.js';
 import { normalizeQuestionType } from '../utils/questionTypeRegistry.js';
+import { assessSourceDependency, isGenericPedagogicalFiller } from './sourceGroundingContract.js';
 
 // Source-Grounded AI Question Generation — the candidate-pool pipeline
 // (master prompt §25-26): oversample -> grounding-validate ->
@@ -19,6 +25,8 @@ const REJECTION_REASONS = Object.freeze({
   DUPLICATE_NOVELTY: 'DUPLICATE_NOVELTY',
   MEMORY_BLOCKED: 'MEMORY_BLOCKED',
   MEMORY_REGENERATE: 'MEMORY_REGENERATE',
+  WEAK_SOURCE_DEPENDENCY: 'WEAK_SOURCE_DEPENDENCY',
+  GENERIC_FILLER: 'GENERIC_FILLER',
 });
 
 const bumpReason = (reasons, key) => {
@@ -76,6 +84,8 @@ export const generateWithNoveltyAndGrounding = async ({
   batchTrackerFactory = createBatchNoveltyTracker,
   memoryPolicy = null,
   maxMemoryRegenerations = 2,
+  allowLowSupport = false,
+  onStage = async () => {},
 }) => {
   const accepted = [];
   const acceptedByType = {};
@@ -100,6 +110,7 @@ export const generateWithNoveltyAndGrounding = async ({
   // same refusal again.
   let broadenFocus = false;
   let memoryRegenerationBudget = maxMemoryRegenerations;
+  const timings = { embeddingMs: 0, vectorSearchMs: 0, llmMs: 0, validationMs: 0, deduplicationMs: 0 };
 
   const resolvedMemoryPolicy = memoryPolicy || {
     exact: REPEAT_POLICIES.BLOCK,
@@ -112,6 +123,7 @@ export const generateWithNoveltyAndGrounding = async ({
     attempts < sourceGroundedConfig.CANDIDATE_POOL_MAX_ATTEMPTS &&
     consecutiveEmptyAttempts < 2
   ) {
+    await onStage('GENERATING', 'Generating questions from retrieved evidence');
     attempts += 1;
     const missingDistribution = exactDistributionRequested
       ? resolveMissingDistribution(requestedDistribution, acceptedByType)
@@ -131,6 +143,7 @@ export const generateWithNoveltyAndGrounding = async ({
       candidates,
       insufficientSourceMaterial: attemptInsufficient,
       insufficientReason: attemptInsufficientReason,
+      timings: attemptTimings = {},
     } = await generatorFn({
       tenantId,
       userId,
@@ -145,6 +158,9 @@ export const generateWithNoveltyAndGrounding = async ({
       examDescription,
       excludeQuestionTexts: accepted.map((question) => question.questionText),
       broadenFocus,
+    });
+    ['embeddingMs', 'vectorSearchMs', 'llmMs'].forEach((key) => {
+      timings[key] += Number(attemptTimings[key]) || 0;
     });
 
     if (attemptInsufficient) {
@@ -185,22 +201,60 @@ export const generateWithNoveltyAndGrounding = async ({
         continue;
       }
 
+      // This is deliberately before novelty reservation. A writing prompt
+      // that merely repeats a broad subject can be unique and still be
+      // useless; no mode may accept it as a low-support review candidate.
+      if (isGenericPedagogicalFiller(candidate)) {
+        bumpReason(rejectionReasons, REJECTION_REASONS.GENERIC_FILLER);
+        continue;
+      }
+      const dependency = assessSourceDependency({
+        questionType: candidate.questionType,
+        questionText: candidate.questionText,
+        passage: candidate.passage,
+        evidenceChunks: candidate.retrievedChunksForValidation || [],
+      });
+      if (!dependency.valid) {
+        bumpReason(rejectionReasons, REJECTION_REASONS.WEAK_SOURCE_DEPENDENCY);
+        continue;
+      }
+
       if (batchTracker.isDuplicate(candidate)) {
         bumpReason(rejectionReasons, REJECTION_REASONS.DUPLICATE_BATCH);
         continue;
       }
 
+      const validationStartedAt = Date.now();
+      await onStage('VERIFYING_GROUNDING', 'Verifying source support');
+      const intendedGroundingMode = resolveGroundingMode({
+        questionType: candidate.questionType,
+        declaredMode: candidate.declaredGroundingMode,
+      });
       const grounding = await groundingFn({
         questionText: candidate.questionText,
         correctAnswer: candidate.correctAnswer,
+        questionType: candidate.questionType,
+        passage: candidate.passage,
+        groundingMode: intendedGroundingMode,
         retrievedChunks: candidate.retrievedChunksForValidation || [],
         tenantId,
         userId,
       });
-      if (!grounding.grounded) {
+      timings.validationMs += Date.now() - validationStartedAt;
+      const lowSupportAccepted = allowLowSupport && grounding.verdict === 'PARTIALLY_SUPPORTED';
+      if (!grounding.grounded && !lowSupportAccepted) {
         bumpReason(rejectionReasons, REJECTION_REASONS.NOT_GROUNDED);
         continue;
       }
+      const finalGroundingMode = lowSupportAccepted
+        ? GROUNDING_MODES.LOW_SUPPORT
+        : (grounding.groundingMode || intendedGroundingMode);
+      const groundingConfidence = assessGroundingConfidence({
+        score: grounding.score,
+        verdict: grounding.verdict || (grounding.grounded ? 'SUPPORTED' : 'UNSUPPORTED'),
+        groundingMode: finalGroundingMode,
+        evidenceChunks: candidate.retrievedChunksForValidation || [],
+      });
 
       const blueprint = {
         topic: blueprintTopic || topic,
@@ -210,6 +264,8 @@ export const generateWithNoveltyAndGrounding = async ({
         difficulty,
       };
 
+      const deduplicationStartedAt = Date.now();
+      await onStage('CHECKING_NOVELTY', 'Checking for previous or duplicate questions');
       const memoryCheck = await memoryPolicyFn({
         tenantId,
         question: candidate,
@@ -249,6 +305,7 @@ export const generateWithNoveltyAndGrounding = async ({
       }
 
       const reservation = await noveltyReserveFn({ tenantId, question: candidate, blueprint, generationRunId });
+      timings.deduplicationMs += Date.now() - deduplicationStartedAt;
       if (!reservation.novel) {
         bumpReason(rejectionReasons, REJECTION_REASONS.DUPLICATE_NOVELTY);
         continue;
@@ -260,11 +317,14 @@ export const generateWithNoveltyAndGrounding = async ({
       // resolution) is carried through so routes/ai.js can freeze
       // Xamigo-owned source references (services/questionProvenanceService.js).
       // eslint-disable-next-line no-unused-vars
-      const { retrievedChunksForValidation, citedEvidence, ...candidateWithoutTransientFields } = candidate;
+      const { retrievedChunksForValidation, citedEvidence, declaredGroundingMode, ...candidateWithoutTransientFields } = candidate;
       accepted.push({
         ...candidateWithoutTransientFields,
         citedEvidence: citedEvidence || undefined,
         groundingVerdict: grounding.verdict || (grounding.grounded ? 'SUPPORTED' : undefined),
+        groundingMode: finalGroundingMode,
+        groundingConfidence: groundingConfidence.confidence,
+        groundingBand: groundingConfidence.band,
         // Educator-facing "Previous Question Check" status (spec Part 18) —
         // a category + rounded %, never a raw cosine. SAME_CONCEPT is not a
         // rejection; only EXACT/NEAR were already blocked above.
@@ -318,5 +378,6 @@ export const generateWithNoveltyAndGrounding = async ({
     requestedDistribution: Object.fromEntries(requestedDistribution.map(({ type, count }) => [type, count])),
     generatedDistribution: { ...acceptedByType },
     missingDistribution,
+    timings,
   };
 };

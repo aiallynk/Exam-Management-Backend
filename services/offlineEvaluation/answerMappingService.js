@@ -4,7 +4,7 @@ import offlineEvaluationConfig from '../../config/offlineEvaluationConfig.js';
 
 // Part H — answer segmentation & question mapping. Walks the FROZEN,
 // already-delivered QuestionPaper structure (Section.order then
-// Question.order — see docs/XAMIGO_V2_OFFLINE_EVALUATION_INSPECTION.md
+// Question.order — see DOCS/history/XAMIGO_V2_OFFLINE_EVALUATION_INSPECTION.md
 // Part 14) to reconstruct the printed-paper question sequence. Never
 // consults mutable QuestionVersion / the Question Bank — only the actual
 // Question documents on this specific paper are authoritative for

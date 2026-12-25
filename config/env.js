@@ -37,13 +37,24 @@ See server/env.example for reference.
     throw new Error(errorMessage);
   }
   
-  // Validate JWT secrets are not default/weak values
+  // Validate JWT secrets are not default/weak values. In production this
+  // must fail closed, not just warn: a known placeholder secret means every
+  // JWT this server issues is forgeable by anyone who has read env.example.
+  const isProduction = process.env.NODE_ENV === 'production';
   if (process.env.JWT_SECRET === 'change-me' || process.env.JWT_SECRET === 'secret') {
-    console.warn('⚠️  WARNING: JWT_SECRET appears to be using a default/weak value. Please change it in production!');
+    const message = '⚠️  JWT_SECRET is using a known default/placeholder value. Set a unique secret before starting the server.';
+    if (isProduction) {
+      throw new Error(message);
+    }
+    console.warn(`${message} (allowed outside production)`);
   }
-  
+
   if (process.env.JWT_REFRESH_SECRET === 'change-me-too' || process.env.JWT_REFRESH_SECRET === 'secret') {
-    console.warn('⚠️  WARNING: JWT_REFRESH_SECRET appears to be using a default/weak value. Please change it in production!');
+    const message = '⚠️  JWT_REFRESH_SECRET is using a known default/placeholder value. Set a unique secret before starting the server.';
+    if (isProduction) {
+      throw new Error(message);
+    }
+    console.warn(`${message} (allowed outside production)`);
   }
 
   // NOVELTY_SIGNATURE_SECRET is NOT in REQUIRED_ENV_VARS on purpose: the
@@ -71,7 +82,10 @@ See server/env.example for reference.
 validateEnvVars();
 
 const DEFAULT_OPENAI_MODEL = 'gpt-4o-mini';
-const DEFAULT_OPENAI_QUESTION_MODEL = 'gpt-5.6-luna-medium';
+// GPT-5.6 Luna is the configured high-volume question-generation model.
+// Reasoning effort is an independent runtime choice; it is not encoded in a
+// fabricated model ID such as "gpt-5.6-luna-medium".
+const DEFAULT_OPENAI_QUESTION_MODEL = 'gpt-5.6-luna';
 const DEFAULT_GEMINI_MODEL = 'gemini-3.1-flash-lite';
 const resolveOpenAiModel = () => {
   const configured = String(process.env.OPENAI_MODEL || '').trim();
@@ -101,6 +115,9 @@ const config = {
   tokenTtlMinutes: parseInt(process.env.TOKEN_TTL_MINUTES || '15', 10),
   refreshTtlDays: parseInt(process.env.REFRESH_TTL_DAYS || '7', 10),
   openaiApiKey: process.env.OPENAI_API_KEY,
+  // API Platform Organization Admin Key for /v1/organization/usage/* and
+  // /v1/organization/costs. Not the inference key and not a ChatGPT workspace key.
+  openaiAdminKey: process.env.OPENAI_ADMIN_KEY || '',
   openaiModel: resolveOpenAiModel(),
   openaiEmbeddingModel: process.env.OPENAI_EMBEDDING_MODEL || 'text-embedding-3-small',
   // Optional. Name of an Atlas Vector Search index over
@@ -188,6 +205,12 @@ const config = {
 
   // OpenAI models (OPENAI_MODEL remains the legacy fallback)
   openaiQuestionModel: process.env.OPENAI_QUESTION_MODEL || DEFAULT_OPENAI_QUESTION_MODEL,
+  openaiQuestionReasoningEffort: String(process.env.OPENAI_QUESTION_REASONING_EFFORT || 'medium').trim().toLowerCase(),
+  // Grounding verification is a small bounded classifier — it gets its own
+  // reasoning-effort knob, independent of question generation. Only applied
+  // when the grounding model is reasoning-capable; the OpenAI adapter drops it
+  // for a non-reasoning classification model (e.g. gpt-4o-mini).
+  openaiGroundingReasoningEffort: String(process.env.OPENAI_GROUNDING_REASONING_EFFORT || 'low').trim().toLowerCase(),
   openaiClassificationModel: process.env.OPENAI_CLASSIFICATION_MODEL || process.env.OPENAI_MODEL || DEFAULT_OPENAI_MODEL,
   openaiImageModel: process.env.OPENAI_IMAGE_MODEL || process.env.OPENAI_MODEL || DEFAULT_OPENAI_MODEL,
 

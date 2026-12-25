@@ -146,6 +146,9 @@ export const buildQuestionProvenance = ({
   generationRunId = null,
   generationOperationId = '',
   groundingVerdict = null,
+  groundingMode = null,
+  groundingConfidence = null,
+  groundingBand = null,
   sourceReferences = [],
   noveltySignatures = null,
   generatedAt = new Date(),
@@ -160,6 +163,16 @@ export const buildQuestionProvenance = ({
     generationRunId: generationRunId || undefined,
     generationOperationId: trim(generationOperationId) || undefined,
     groundingVerdict: groundingVerdict || (refs.length ? 'SUPPORTED' : 'NOT_APPLICABLE'),
+    groundingMode: ['DIRECT', 'CONTEXT_DERIVED', 'LOW_SUPPORT'].includes(String(groundingMode || '').toUpperCase())
+      || String(groundingMode || '').toUpperCase() === 'PASSAGE_ANCHORED'
+      ? String(groundingMode).toUpperCase()
+      : undefined,
+    groundingConfidence: Number.isFinite(Number(groundingConfidence))
+      ? Math.max(0, Math.min(1, Number(groundingConfidence)))
+      : undefined,
+    groundingBand: ['HIGH', 'MEDIUM', 'LOW'].includes(String(groundingBand || '').toUpperCase())
+      ? String(groundingBand).toUpperCase()
+      : undefined,
     revalidationState: 'CURRENT',
     generatedAt,
     sourceReferences: refs.length ? refs : undefined,
@@ -181,6 +194,7 @@ const USAGE_LABEL = {
   QUESTION_CONCEPT: 'Question concept',
   ANSWER_SUPPORT: 'Answer support',
   SCENARIO_CONTEXT: 'Scenario context',
+  PASSAGE_STIMULUS: 'Source passage shown to candidate',
   IMAGE_CONTEXT: 'Image context',
 };
 
@@ -225,6 +239,9 @@ export const toProvenanceView = (provenance) => {
     sourcePolicy: p.sourcePolicy || (refs.length ? 'SELECTED_CONTEXT' : 'NONE'),
     sourceLabel,
     grounding: GROUNDING_LABEL[p.groundingVerdict] || (refs.length ? 'Verified' : 'Not source-grounded'),
+    groundingMode: p.groundingMode || null,
+    groundingConfidence: Number.isFinite(Number(p.groundingConfidence)) ? Number(p.groundingConfidence) : null,
+    groundingBand: p.groundingBand || null,
     needsRevalidation: p.revalidationState === 'SOURCE_REFERENCE_NEEDS_REVALIDATION',
     creatorInstructionSnapshot: p.creatorInstructionSnapshot || null,
     generatedAt: p.generatedAt || null,

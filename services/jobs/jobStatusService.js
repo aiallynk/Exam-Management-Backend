@@ -1,5 +1,5 @@
-import IORedis from 'ioredis';
 import { logError } from '../../utils/logger.js';
+import { getRedisUrl, createRedisConnection } from '../../config/redisConnection.js';
 
 const JOB_STATUS_PREFIX = 'xamigo:job:status:';
 const JOB_STATUS_TTL_SECONDS = 60 * 60 * 24 * 7;
@@ -7,9 +7,8 @@ const JOB_STATUS_TTL_SECONDS = 60 * 60 * 24 * 7;
 let redis = null;
 
 const getRedis = () => {
-  const url = String(process.env.REDIS_URL || '').trim();
-  if (!url) return null;
-  if (!redis) redis = new IORedis(url, { maxRetriesPerRequest: null, enableReadyCheck: false });
+  if (!getRedisUrl()) return null;
+  if (!redis) redis = createRedisConnection('job-status');
   return redis;
 };
 

@@ -28,11 +28,20 @@ const sanitizeText = (value) => String(value || '').replace(/\u0000/g, '').trim(
 
 const isPlaceholderKnowledgeText = (text) => {
   const sample = String(text || '').toLowerCase();
+  const containsOrderedOptionLabels = () => sample.split(/\r\n|[\r\n\u2028\u2029]/).some((line) => {
+    let position = 0;
+    for (const label of ['option a', 'option b', 'option c', 'option d']) {
+      position = line.indexOf(label, position);
+      if (position < 0) return false;
+      position += label.length;
+    }
+    return true;
+  });
   return (
     sample.includes('scanned question block')
     || sample.includes('manual review required')
     || sample.includes('imported scanned question')
-    || /option a.*option b.*option c.*option d/i.test(sample)
+    || containsOrderedOptionLabels()
   );
 };
 
@@ -44,11 +53,37 @@ export const classifyPdfTextLayer = ({ text = '', numPages = 1 } = {}) => {
   return PDF_PAGE_CLASS.MIXED;
 };
 
+const renderPdfPageText = async (pageData) => {
+  const textContent = await pageData.getTextContent({
+    normalizeWhitespace: false,
+    disableCombineTextItems: false,
+  });
+  let lastY;
+  let text = '';
+  for (const item of textContent.items || []) {
+    if (lastY === item.transform?.[5] || !lastY) text += item.str || '';
+    else text += `\n${item.str || ''}`;
+    lastY = item.transform?.[5];
+  }
+  return sanitizeText(text);
+};
+
 const extractPdfNativeText = async (buffer) => {
-  const parsed = await pdfParse(buffer);
+  const pageTexts = [];
+  // pdf-parse invokes pagerender once per PDF page in order. Keeping these
+  // boundaries is the only safe way to attach a page to a retrieved chunk;
+  // a character-count split across pages would be fabricated provenance.
+  const parsed = await pdfParse(buffer, {
+    pagerender: async (pageData) => {
+      const text = await renderPdfPageText(pageData);
+      pageTexts.push(text);
+      return text;
+    },
+  });
   return {
-    text: sanitizeText(parsed?.text || ''),
+    text: sanitizeText(pageTexts.join('\n\n') || parsed?.text || ''),
     numPages: parsed?.numpages || 1,
+    pageTexts,
     extractionMethod: 'pdf-native',
   };
 };
@@ -137,17 +172,20 @@ const extractImageTextWithVision = async ({ buffer, extension, tenantId, userId 
  * Must NOT invoke question-import structured OCR pipelines.
  */
 export const extractContentLibraryDocument = async (file, { tenantId = null, userId = null } = {}) => {
+  const startedAt = Date.now();
   const extension = path.extname(file?.originalname || '').toLowerCase();
   const extractionErrors = [];
 
   if (extension === '.pdf') {
     let native;
+    const nativeStartedAt = Date.now();
     try {
       native = await extractPdfNativeText(file.buffer);
     } catch (error) {
       extractionErrors.push({ stage: 'pdf-native', message: error?.message || 'PDF text extraction failed' });
       native = { text: '', numPages: 1, extractionMethod: 'pdf-native-failed' };
     }
+    const nativeExtractionMs = Date.now() - nativeStartedAt;
 
     const pageClass = classifyPdfTextLayer({ text: native.text, numPages: native.numPages });
 
@@ -161,6 +199,8 @@ export const extractContentLibraryDocument = async (file, { tenantId = null, use
         extractionErrors,
         ocrPages: 0,
         nativePages: native.numPages,
+        pageTexts: native.pageTexts,
+        timings: { nativeExtractionMs, ocrMs: 0, totalExtractionMs: Date.now() - startedAt },
       };
     }
 
@@ -174,10 +214,14 @@ export const extractContentLibraryDocument = async (file, { tenantId = null, use
         extractionErrors,
         ocrPages: 0,
         nativePages: native.numPages,
+        pageTexts: native.pageTexts,
+        timings: { nativeExtractionMs, ocrMs: 0, totalExtractionMs: Date.now() - startedAt },
       };
     }
 
+    const ocrStartedAt = Date.now();
     const ocr = await extractScannedPdfWithVision({ buffer: file.buffer, tenantId, userId });
+    const ocrMs = Date.now() - ocrStartedAt;
     const mergedText = sanitizeText([native.text, ocr.text].filter(Boolean).join('\n\n'));
     return {
       text: mergedText,
@@ -188,11 +232,14 @@ export const extractContentLibraryDocument = async (file, { tenantId = null, use
       extractionErrors,
       ocrPages: mergedText && !native.text ? (native.numPages || 1) : 0,
       nativePages: native.text ? native.numPages : 0,
+      timings: { nativeExtractionMs, ocrMs, totalExtractionMs: Date.now() - startedAt },
     };
   }
 
   if (['.png', '.jpg', '.jpeg', '.webp'].includes(extension)) {
+    const ocrStartedAt = Date.now();
     const ocr = await extractImageTextWithVision({ buffer: file.buffer, extension, tenantId, userId });
+    const ocrMs = Date.now() - ocrStartedAt;
     return {
       text: ocr.text,
       extractionMethod: ocr.extractionMethod,
@@ -202,6 +249,7 @@ export const extractContentLibraryDocument = async (file, { tenantId = null, use
       extractionErrors,
       ocrPages: ocr.text ? 1 : 0,
       nativePages: 0,
+      timings: { nativeExtractionMs: 0, ocrMs, totalExtractionMs: Date.now() - startedAt },
     };
   }
 
@@ -218,6 +266,7 @@ export const extractContentLibraryDocument = async (file, { tenantId = null, use
       extractionErrors: parsed?.extractionErrors || extractionErrors,
       ocrPages: 0,
       nativePages: 0,
+      timings: { nativeExtractionMs: 0, ocrMs: 0, totalExtractionMs: Date.now() - startedAt },
     };
   }
   return {
@@ -229,6 +278,7 @@ export const extractContentLibraryDocument = async (file, { tenantId = null, use
     extractionErrors: parsed?.extractionErrors || extractionErrors,
     ocrPages: 0,
     nativePages: 0,
+    timings: { nativeExtractionMs: 0, ocrMs: 0, totalExtractionMs: Date.now() - startedAt },
   };
 };
 
@@ -289,4 +339,29 @@ export const semanticChunkText = (
   if (buffer.trim()) flush();
 
   return chunks.filter(Boolean);
+};
+
+const headingForText = (text) => {
+  const firstLine = String(text || '').split(/\r?\n/).map((line) => line.trim()).find(Boolean) || '';
+  if (!firstLine || firstLine.length > 160 || /[.!?]$/.test(firstLine)) return '';
+  return firstLine;
+};
+
+// Semantic chunks with only source-owned metadata. Native PDF page text is
+// chunked per page so a retrieved reference can name its real page; formats
+// without reliable page boundaries simply leave pageStart/pageEnd absent.
+export const semanticChunkDocument = ({ text = '', pageTexts = [] } = {}, options = {}) => {
+  const pages = Array.isArray(pageTexts) ? pageTexts.map((page) => sanitizeText(page)) : [];
+  if (pages.some(Boolean)) {
+    return pages.flatMap((pageText, pageIndex) => semanticChunkText(pageText, options).map((chunkText) => ({
+      text: chunkText,
+      pageStart: pageIndex + 1,
+      pageEnd: pageIndex + 1,
+      sectionTitle: headingForText(pageText),
+    })));
+  }
+  return semanticChunkText(text, options).map((chunkText) => ({
+    text: chunkText,
+    sectionTitle: headingForText(chunkText),
+  }));
 };

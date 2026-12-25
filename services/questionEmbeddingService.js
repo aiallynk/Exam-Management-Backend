@@ -29,6 +29,15 @@ const embedOne = async (text, { tenantId, userId, feature }) => {
   });
 };
 
+// One bounded provider request for a generated shard, reused for historical
+// semantic memory and local same-batch similarity checks.
+export const embedQuestionTexts = async (texts, { tenantId, userId = null, feature = 'question_generation_semantic_batch' } = {}) => {
+  if (!isEmbeddingEngineConfigured()) return [];
+  const input = (Array.isArray(texts) ? texts : []).map((text) => String(text || '').slice(0, 8000));
+  if (!input.length) return [];
+  return runEngineEmbedding({ texts: input, tenantId, userId, feature });
+};
+
 // Best-effort, shared by both subject types below. Never throws — an
 // embedding failure must not block question/version creation, and the
 // memory-check endpoint already degrades gracefully when no embedding
@@ -103,6 +112,19 @@ const inAppCosineFallback = async ({ tenantId, queryEmbedding, limit }) => {
     .slice(0, limit);
 };
 
+export const findSemanticQuestionMatchesByEmbedding = async ({ tenantId, queryEmbedding, limit = 10 }) => {
+  if (!Array.isArray(queryEmbedding) || !queryEmbedding.length) {
+    return { matches: [], available: false, method: 'UNAVAILABLE_EMBEDDING_FAILED', embeddingModel: EMBEDDING_MODEL() };
+  }
+  const atlasResults = await atlasVectorSearch({ tenantId, queryEmbedding, limit });
+  const rows = atlasResults !== null ? atlasResults : await inAppCosineFallback({ tenantId, queryEmbedding, limit });
+  const method = atlasResults !== null ? 'ATLAS_VECTOR_SEARCH' : 'IN_APP_COSINE_FALLBACK';
+  const matches = rows
+    .filter((row) => row.score >= MIN_SEMANTIC_SCORE)
+    .map((row) => ({ questionId: row.questionId || null, questionVersionId: row.questionVersionId || null, questionType: row.questionType, difficulty: row.difficulty, score: Number(row.score.toFixed(4)) }));
+  return { matches, available: true, method, embeddingModel: EMBEDDING_MODEL() };
+};
+
 export const findSemanticQuestionMatches = async ({ tenantId, queryText, limit = 10, userId = null }) => {
   if (!isQuestionEmbeddingConfigured()) {
     return { matches: [], available: false, method: 'UNAVAILABLE_NO_EMBEDDING_PROVIDER', embeddingModel: null };
@@ -117,13 +139,7 @@ export const findSemanticQuestionMatches = async ({ tenantId, queryText, limit =
     return { matches: [], available: false, method: 'UNAVAILABLE_EMBEDDING_FAILED', embeddingModel: EMBEDDING_MODEL };
   }
 
-  const atlasResults = await atlasVectorSearch({ tenantId, queryEmbedding, limit });
-  const rows = atlasResults !== null ? atlasResults : await inAppCosineFallback({ tenantId, queryEmbedding, limit });
-  const method = atlasResults !== null ? 'ATLAS_VECTOR_SEARCH' : 'IN_APP_COSINE_FALLBACK';
-  const matches = rows
-    .filter((row) => row.score >= MIN_SEMANTIC_SCORE)
-    .map((row) => ({ questionId: row.questionId || null, questionVersionId: row.questionVersionId || null, questionType: row.questionType, difficulty: row.difficulty, score: Number(row.score.toFixed(4)) }));
-  return { matches, available: true, method, embeddingModel: EMBEDDING_MODEL };
+  return findSemanticQuestionMatchesByEmbedding({ tenantId, queryEmbedding, limit });
 };
 
 // Part 6's explicit ask: "Do not silently claim production semantic memory

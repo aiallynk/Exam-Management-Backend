@@ -7,10 +7,34 @@ import { resolveTenantFeature } from './tenantFeatureService.js';
 import { logError } from '../utils/logger.js';
 
 const METADATA_PROMPT = `Analyze this academic content excerpt and return JSON with optional suggested metadata only:
-title, resourceType, subject, chapter, unit, topic, language, academicLevel, keywords.
-Use UNKNOWN for fields you cannot infer. Do not include tenant or permission fields.`;
+title, resourceType, subject, chapter, unit, topic, language, academicLevel, potentialAcademicScopeSuggestion, keywords.
+Use UNKNOWN for fields you cannot infer. Do not return tenant IDs, user IDs, database IDs, permission fields, or any academic-scope IDs. These are suggestions for an educator to review, not authoritative metadata.`;
+
+const normalizeSuggestion = (raw = {}) => {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const text = (value, max = 200) => {
+    const normalized = String(value || '').trim();
+    return normalized && normalized.toUpperCase() !== 'UNKNOWN' ? normalized.slice(0, max) : '';
+  };
+  const keywords = Array.isArray(raw.keywords)
+    ? [...new Set(raw.keywords.map((value) => text(value, 80)).filter(Boolean))].slice(0, 20)
+    : [];
+  return {
+    title: text(raw.title, 300),
+    resourceType: text(raw.resourceType, 80),
+    subject: text(raw.subject, 200),
+    chapter: text(raw.chapter, 200),
+    unit: text(raw.unit, 200),
+    topic: text(raw.topic, 200),
+    language: text(raw.language, 100),
+    academicLevel: text(raw.academicLevel, 200),
+    potentialAcademicScopeSuggestion: text(raw.potentialAcademicScopeSuggestion, 300),
+    keywords,
+  };
+};
 
 export const enrichContentMetadata = async ({ tenantId, userId, sourceId, resourceId = null }) => {
+  const startedAt = Date.now();
   const indexing = await resolveTenantFeature(tenantId, 'AI_CONTENT_INDEXING');
   if (!indexing?.effectiveEnabled) return { enriched: false, reason: 'AI_CONTENT_INDEXING disabled' };
 
@@ -39,25 +63,32 @@ export const enrichContentMetadata = async ({ tenantId, userId, sourceId, resour
 
   let detected = {};
   try {
-    detected = JSON.parse(completion?.choices?.[0]?.message?.content || '{}');
+    detected = normalizeSuggestion(JSON.parse(completion?.choices?.[0]?.message?.content || '{}'));
   } catch {
     detected = {};
   }
 
   await ContextSource.updateOne(
     { _id: sourceId, tenantId },
-    { $set: { detectedMetadata: detected, metadataEnrichedAt: new Date() } }
+    {
+      $set: {
+        detectedMetadata: detected,
+        metadataEnrichedAt: new Date(),
+        'processingPerformance.enrichmentMs': Date.now() - startedAt,
+      },
+    }
   );
 
   if (resourceId) {
     const resource = await LibraryResource.findOne({ _id: resourceId, tenantId });
     if (resource) {
-      if (!resource.chapter && detected.chapter && detected.chapter !== 'UNKNOWN') resource.chapter = String(detected.chapter).slice(0, 200);
-      if (!resource.unit && detected.unit && detected.unit !== 'UNKNOWN') resource.unit = String(detected.unit).slice(0, 200);
-      if (!resource.topic && detected.topic && detected.topic !== 'UNKNOWN') resource.topic = String(detected.topic).slice(0, 200);
-      resource.metadata = {
-        ...(resource.metadata || {}),
-        detected: detected,
+      // Do not silently write inferred values into educator metadata. The
+      // suggestion is retained on the logical resource for review; applying
+      // it remains an explicit editor action.
+      resource.metadataSuggestions = {
+        detected,
+        sourceId: String(sourceId),
+        generatedAt: new Date(),
       };
       await resource.save();
     }
@@ -65,3 +96,5 @@ export const enrichContentMetadata = async ({ tenantId, userId, sourceId, resour
 
   return { enriched: true, detected };
 };
+
+export { normalizeSuggestion };

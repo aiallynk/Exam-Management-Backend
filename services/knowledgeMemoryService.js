@@ -25,11 +25,22 @@ export const runSourceIndexingPipeline = async ({ tenantId, userId, sourceId, re
   const refreshed = await reprocessContentLibrarySource(user, sourceId, { onProgress, jobId });
 
   if (refreshed?.status === 'READY') {
-    await onProgress(85, 'Enriching metadata');
+    // Enrichment is optional and does not make indexed material unusable.
+    // Keep status READY while truthfully exposing the actual suggestion stage.
+    await ContextSource.updateOne(
+      { _id: sourceId, tenantId, status: 'READY' },
+      { $set: { processingStage: 'ENRICHING', lastHeartbeatAt: new Date() } }
+    );
+    await onProgress(85, 'Identifying subject, topics, and language');
     try {
       await enrichContentMetadata({ tenantId, userId, sourceId, resourceId: resourceId || source.libraryResourceId });
     } catch (error) {
       logError(error, { context: 'knowledgeMemoryService.enrichMetadata', tenantId, sourceId });
+    } finally {
+      await ContextSource.updateOne(
+        { _id: sourceId, tenantId, status: 'READY' },
+        { $set: { processingStage: 'AI_READY', lastHeartbeatAt: new Date() } }
+      );
     }
   }
 

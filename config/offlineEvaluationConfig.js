@@ -49,7 +49,7 @@ export default Object.freeze({
   IDENTITY_HEADER_FRACTION: positiveNumber('ANSWER_SCRIPT_IDENTITY_HEADER_FRACTION', 0.32, { min: 0.15, max: 0.5 }),
 
   // --- Durable queues / provider limits ---
-  DOCUMENT_CONCURRENCY: positiveInteger('ANSWER_SCRIPT_DOCUMENT_CONCURRENCY', 2, { max: 64 }),
+  DOCUMENT_CONCURRENCY: positiveInteger('ANSWER_SCRIPT_DOCUMENT_CONCURRENCY', 1, { max: 64 }),
   AI_CONCURRENCY: positiveInteger('ANSWER_SCRIPT_AI_CONCURRENCY', 2, { max: 64 }),
   RENDER_CONCURRENCY: positiveInteger('ANSWER_SCRIPT_RENDER_CONCURRENCY', 1, { max: 32 }),
   MAX_ACTIVE_PER_TENANT: positiveInteger('ANSWER_SCRIPT_MAX_PER_TENANT', 2, { max: 32 }),

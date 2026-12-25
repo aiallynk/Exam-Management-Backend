@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import bcrypt from 'bcryptjs';
 import { generateUniqueIdWithCheck, ID_PREFIXES } from '../utils/idGenerator.js';
+import { validateUserRoleCompatibility } from '../services/userRoleCompatibilityService.js';
 
 /**
  * User Model - Multi-Role System
@@ -176,6 +177,24 @@ UserSchema.index({ tenantId: 1, primaryOrganizationUnitId: 1 });
 UserSchema.index({ tenantId: 1, 'organizationUnitAccess.organizationUnitId': 1 });
 UserSchema.index({ tenantId: 1, 'academicAdminScope.programIds': 1 });
 UserSchema.index({ tenantId: 1, role: 1, 'academicProfile.gradeLevel': 1 });
+
+// The schema validates the same central policy used by every supported
+// create/edit service. This closes direct model/API/seed bypasses without
+// silently changing legacy records: an invalid historical record can still be
+// inspected, but any future role mutation/save fails closed and reports the
+// policy violation for review.
+UserSchema.pre('validate', function validateRoleCompatibility(next) {
+  try {
+    const normalizedRoles = validateUserRoleCompatibility({
+      role: this.role,
+      roles: Array.isArray(this.roles) && this.roles.length ? this.roles : [this.role],
+    });
+    this.roles = normalizedRoles;
+    next();
+  } catch (error) {
+    next(error);
+  }
+});
 
 // Keep `roles` populated and guaranteed to contain the primary `role`.
 // Documents saved before this field existed have no `roles` at all — this

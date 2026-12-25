@@ -15,6 +15,7 @@
 import { hasRole } from '../utils/userRoles.js';
 import { resolveAcademicVisibility } from './academicAccessService.js';
 import { OrganizationUnit, CourseOffering } from '../models/academic/index.js';
+import { expandOrganizationUnits } from './organizationContextService.js';
 import { logAuditEvent, AUDIT_ACTIONS } from '../utils/auditLogger.js';
 
 export class UserProvisioningScopeError extends Error {
@@ -108,6 +109,43 @@ export async function resolveTargetLocationForUserCreation({ actor, requestedLoc
   }
 
   throw new UserProvisioningScopeError(403, 'This role is not authorized to create users.', 'ROLE_NOT_AUTHORIZED');
+}
+
+/**
+ * A home-location change is a transfer, not a cosmetic profile edit. Refuse
+ * to strand active teaching/creator assignments at the old location; an
+ * administrator must first reassign/archive those CourseOfferings or select
+ * a home location that governs every active assignment.
+ */
+export async function assertHomeLocationTransferCompatible({ user, nextLocationId }) {
+  const activeAssignments = await CourseOffering.find({
+    tenantId: user.tenantId,
+    status: 'ACTIVE',
+    $or: [
+      { facultyUserId: user._id },
+      { assessmentCreatorUserIds: user._id },
+    ],
+  }).select('organizationUnitId').lean();
+  if (!activeAssignments.length) return true;
+
+  // An explicitly delegated legacy/exception location remains valid after a
+  // home transfer; only normal membership is forbidden from being inferred.
+  const governedRoots = [
+    nextLocationId,
+    ...(Array.isArray(user.organizationUnitAccess)
+      ? user.organizationUnitAccess.map((entry) => entry?.organizationUnitId || entry)
+      : []),
+  ].filter(Boolean);
+  const governedUnits = new Set(await expandOrganizationUnits(user.tenantId, governedRoots));
+  const conflicting = activeAssignments.filter((offering) => !governedUnits.has(id(offering.organizationUnitId)));
+  if (conflicting.length) {
+    throw new UserProvisioningScopeError(
+      409,
+      'This home-location transfer would leave active teaching or assessment assignments at another location. Reassign or archive those Course Offerings first.',
+      'TRANSFER_REASSIGNMENT_REQUIRED',
+    );
+  }
+  return true;
 }
 
 /** Single audit call site for every user-creation path so the event shape never drifts. */

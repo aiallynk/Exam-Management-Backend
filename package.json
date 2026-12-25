@@ -8,7 +8,9 @@
     "start": "node server.js",
     "dev": "node --watch server.js",
     "test": "node --test tests/*.test.js",
-    "build": "node --check server.js && node --check routes/tenantFeatures.js && node --check routes/superAdmin.js && node --check routes/tenantEvaluators.js && node --check routes/examEvaluators.js && node --check services/evaluatorAssignmentService.js && node --check models/ExaminerAssignment.js && node --check scripts/migrateEvaluatorAssignmentIndexes.js && node --check routes/ai.js && node --check services/contextIngestionService.js && node --check services/secureUrlFetchService.js && node --check services/googleDriveSourceProvider.js && node --check services/contextRetrievalService.js && node --check services/groundedGenerationService.js && node --check services/groundingValidatorService.js && node --check services/noveltyService.js && node --check services/candidatePoolOrchestratorService.js && node --check scripts/migrateSourceGroundedIndexes.js && node --check scripts/backfillHistoricalQuestionSignatures.js && python3 -c \"from pathlib import Path; compile(Path('services/omr/omr.py').read_text(), 'services/omr/omr.py', 'exec')\" && echo 'Server build checks complete'",
+    "audit:production": "node scripts/checkProductionAudit.js",
+    "validate:release-config": "node scripts/validateReleaseConfig.js",
+    "build": "node --check server.js && node --check utils/logger.js && node --check routes/exams.js && node --check routes/sessions.js && node --check routes/tenantFeatures.js && node --check routes/superAdmin.js && node --check routes/tenantEvaluators.js && node --check routes/examEvaluators.js && node --check services/evaluatorAssignmentService.js && node --check services/assessmentFinalizationService.js && node --check models/ExaminerAssignment.js && node --check scripts/migrateEvaluatorAssignmentIndexes.js && node --check routes/ai.js && node --check services/contextIngestionService.js && node --check services/secureUrlFetchService.js && node --check services/googleDriveSourceProvider.js && node --check services/contextRetrievalService.js && node --check services/generationSlotPlannerService.js && node --check services/evidencePlanService.js && node --check services/scalableSourceGroundedGenerationService.js && node --check services/standardGenerationShardingService.js && node --check services/aiGenerationConcurrencyService.js && node --check services/groundedGenerationService.js && node --check services/groundingValidatorService.js && node --check services/noveltyService.js && node --check services/candidatePoolOrchestratorService.js && node --check services/jobs/questionGenerationJobHandler.js && node --check services/jobs/generationFailureClassification.js && node --check services/aiEngine/providers/openaiModelCapabilities.js && node --check services/aiEngine/providers/openaiProvider.js && node --check services/groundingValidatorService.js && node --check services/scalableSourceGroundedGenerationService.js && node --check services/evidencePlanService.js && node --check services/questionQuotaLedgerService.js && node --check services/generationRunTelemetryService.js && node --check utils/strictSchemaValidator.js && node --check scripts/reconcileQuestionQuota.js && node --check config/redisConnection.js && node --check services/jobs/jobDispatcherService.js && node --check services/jobs/knowledgeWorkerService.js && node --check services/offlineEvaluation/answerScriptQueueService.js && node --check services/offlineEvaluation/answerScriptWorkerService.js && node --check scripts/redisDiagnostic.js && node --check scripts/devQueues.js && node --check workers/workerSupervisor.js && node --check workers/knowledgeWorker.js && node --check workers/answerScriptWorker.js && node --check workers/backupWorker.js && node --check services/jobs/workerSupervisorService.js && node --check services/jobs/finishedJobCleanup.js && node --check services/jobs/supervisorState.js && node --check services/offlineEvaluation/answerScriptStaleSweep.js && node --check utils/workerLifecycle.js && node --check ecosystem.config.cjs && node --check scripts/migrateSourceGroundedIndexes.js && node --check scripts/backfillHistoricalQuestionSignatures.js && python3 -c \"from pathlib import Path; compile(Path('services/omr/omr.py').read_text(), 'services/omr/omr.py', 'exec')\" && echo 'Server build checks complete'",
     "seed": "node scripts/seed.js",
     "migrate:evaluator-assignment-indexes": "node scripts/migrateEvaluatorAssignmentIndexes.js",
     "backfill:exam-packages": "node scripts/backfillExamPackages.js",
@@ -16,11 +18,16 @@
     "backup:worker": "node workers/backupWorker.js",
     "knowledge:worker": "node workers/knowledgeWorker.js",
     "answer-scripts:worker": "node workers/answerScriptWorker.js",
+    "dev:queues": "node scripts/devQueues.js",
+    "workers:supervisor": "node workers/workerSupervisor.js",
+    "redis:check": "node scripts/redisDiagnostic.js",
     "benchmark:answer-scripts": "node scripts/answerScriptCapacityBenchmark.js",
     "migrate:answer-script-indexes": "node scripts/migrateAnswerScriptIndexes.js",
     "backup:migrate-legacy": "node scripts/migrateLegacyBackupsToS3.js",
     "migrate:source-grounded-indexes": "node scripts/migrateSourceGroundedIndexes.js",
-    "backfill:historical-question-signatures": "node scripts/backfillHistoricalQuestionSignatures.js"
+    "migrate:ai-cost-indexes": "node scripts/migrateAiCostIndexes.js",
+    "backfill:historical-question-signatures": "node scripts/backfillHistoricalQuestionSignatures.js",
+    "audit:user-hierarchy": "node scripts/auditUserHierarchy.js --dry-run"
   },
   "dependencies": {
     "@aws-sdk/client-kms": "^3.1093.0",
@@ -34,7 +41,7 @@
     "bwip-js": "^4.11.4",
     "compression": "^1.7.4",
     "cors": "^2.8.5",
-    "csv-parse": "^5.5.3",
+    "csv-parse": "^7.0.2",
     "dotenv": "^16.3.1",
     "express": "^4.18.2",
     "express-rate-limit": "^7.1.5",
@@ -46,12 +53,15 @@
     "jsqr": "^1.4.0",
     "mongoose": "^8.0.3",
     "morgan": "^1.10.0",
-    "multer": "^1.4.5-lts.1",
+    "multer": "2.5.0",
     "node-cron": "^4.2.1",
     "nodemailer": "^9.0.3",
     "openai": "^4.20.1",
     "pdf-lib": "^1.17.1",
     "pdf-parse": "^1.1.1",
+    "pino": "^9.14.0",
+    "pino-http": "^10.5.0",
+    "pino-pretty": "^13.1.3",
     "qrcode": "^1.5.3",
     "read-excel-file": "^5.7.1",
     "tar": "^7.5.21",
@@ -59,5 +69,8 @@
   },
   "devDependencies": {
     "nodemon": "^3.0.2"
+  },
+  "overrides": {
+    "mongodb": "6.22.0"
   }
 }

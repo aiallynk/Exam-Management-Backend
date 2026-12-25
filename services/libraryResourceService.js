@@ -167,7 +167,7 @@ export const getLibraryResourceDetail = async (user, resourceId) => {
   const doc = await getLibraryResourceForRead(user, resourceId);
   const [sources, childResources] = await Promise.all([
     ContextSource.find({ tenantId: doc.tenantId, libraryResourceId: doc._id })
-      .select('sourceType originalFilename sourceUrl status failureReason errorCode chunkCount extractedCharCount originalObject createdBy createdAt')
+      .select('sourceType originalFilename sourceUrl status processingStage failureReason errorCode chunkCount extractedCharCount originalObject createdBy createdAt detectedMetadata metadataEnrichedAt processingPerformance')
       .sort({ createdAt: -1 })
       .populate('createdBy', 'name email')
       .lean(),
@@ -183,6 +183,7 @@ export const getLibraryResourceDetail = async (user, resourceId) => {
     sourceCount: sources.length,
     childResourceCount: childResources.length,
     aiReadiness: computeResourceAiReadiness(sources),
+    metadataSuggestions: doc.metadataSuggestions || null,
   };
 };
 

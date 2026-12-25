@@ -11,6 +11,9 @@ import {
   CourseOffering,
 } from '../models/academic/index.js';
 import User from '../models/User.js';
+import { hasRole } from '../utils/userRoles.js';
+import { expandOrganizationUnits } from './organizationContextService.js';
+import { validateUserRoleCompatibility } from './userRoleCompatibilityService.js';
 
 // Maps an Exam.academicContext / resolver-input key to the explicit model
 // that owns it. `sectionId` (not `academicSectionId`) is kept as the
@@ -31,7 +34,7 @@ const CONTEXT_MODELS = {
 };
 
 // Relational-integrity checks for the explicit academic domain models — see
-// docs/XAMIGO_V2_ARCHITECTURE_CONVERGENCE_MAP.md Part "RELATIONAL
+// DOCS/architecture/XAMIGO_V2_ARCHITECTURE_CONVERGENCE_MAP.md Part "RELATIONAL
 // INTEGRITY". A Mongoose `ref` only proves an ObjectId points at *some*
 // document of the right collection and tenant; it does not prove that
 // document is the correct parent in the chain (e.g. that a Course Offering's
@@ -51,7 +54,7 @@ const mustExist = async (Model, id, tenantId, label) => {
 // Cheap cycle guard for the self-referential organization tree: walks up
 // from the proposed parent and rejects if it ever reaches the node being
 // saved (only relevant on update, where `selfId` is set).
-// Ownership model (see docs/XAMIGO_TENANT_ADMIN_IA_UI_CORRECTION.md):
+// Ownership model (see DOCS/reference/XAMIGO_TENANT_ADMIN_IA_UI_CORRECTION.md):
 // platform provisioning (routes/superAdmin.js's tenant-creation flow)
 // creates the one root OrganizationUnit for a tenant. A Tenant Admin can
 // add children under it but must never create a second root — enforced
@@ -123,8 +126,16 @@ export const assertAcademicSectionValid = async ({ tenantId, cohortId }) => {
 };
 
 export const assertEnrollmentValid = async ({ tenantId, userId, academicSessionId, programId, curriculumVersionId, cohortId, academicSectionId }) => {
-  const user = await User.findOne({ _id: userId, tenantId }).select('_id').lean();
+  const user = await User.findOne({ _id: userId, tenantId }).select('_id role roles').lean();
   if (!user) throw badRequest('User is not available in this tenant.');
+  try {
+    validateUserRoleCompatibility({ role: user.role, roles: user.roles });
+  } catch (error) {
+    throw badRequest(error.message);
+  }
+  if (!hasRole(user, 'CANDIDATE')) {
+    throw badRequest('Enrollment requires a Candidate account. Create or select the candidate through the roster flow.');
+  }
   await mustExist(AcademicSession, academicSessionId, tenantId, 'Academic session');
   await mustExist(Program, programId, tenantId, 'Program');
 
@@ -149,6 +160,42 @@ export const assertEnrollmentValid = async ({ tenantId, userId, academicSessionI
     if (String(section.cohortId) !== String(cohortId)) {
       throw badRequest('The selected academic section does not belong to the selected cohort.');
     }
+  }
+};
+
+// CourseOffering is the only normal teaching/creator assignment anchor. A
+// role check alone must not let a Nashik staff member be attached to a Sinnar
+// offering through a manually changed id. `organizationUnitAccess` is read
+// solely as an explicit legacy/delegated exception; normal creation never
+// writes it. The shared subtree resolver permits a home campus to govern its
+// contained academic units without admitting a sibling location.
+const assertStaffAssignmentLocation = async ({ tenantId, user, organizationUnitId, label }) => {
+  const explicitUnitIds = [
+    user.primaryOrganizationUnitId,
+    ...(Array.isArray(user.organizationUnitAccess)
+      ? user.organizationUnitAccess.map((entry) => entry?.organizationUnitId || entry)
+      : []),
+  ].filter(Boolean);
+  if (!explicitUnitIds.length) {
+    throw badRequest(`${label} has no home location. Assign a home location before assigning an academic offering.`);
+  }
+  const activeRoots = await OrganizationUnit.find({
+    tenantId,
+    _id: { $in: explicitUnitIds },
+    status: 'ACTIVE',
+  }).select('_id').lean();
+  if (!activeRoots.length) {
+    throw badRequest(`${label} has no active home or delegated location. Assign an active location before assigning an academic offering.`);
+  }
+  const expandedUnitIds = await expandOrganizationUnits(tenantId, activeRoots.map((unit) => unit._id));
+  const activeUnits = await OrganizationUnit.find({
+    tenantId,
+    _id: { $in: expandedUnitIds },
+    status: 'ACTIVE',
+  }).select('_id').lean();
+  const authorizedUnitIds = activeUnits.map((unit) => String(unit._id));
+  if (!authorizedUnitIds.includes(String(organizationUnitId))) {
+    throw badRequest(`${label} is not authorized for this offering's location.`);
   }
 };
 
@@ -205,18 +252,30 @@ export const assertCourseOfferingValid = async ({
       tenantId,
       status: 'ACTIVE',
       $or: [{ role: 'TEACHER' }, { roles: 'TEACHER' }],
-    }).select('_id').lean();
+    }).select('_id primaryOrganizationUnitId organizationUnitAccess').lean();
     if (!faculty) throw badRequest('The selected faculty member must be an active Teacher in this tenant.');
+    await assertStaffAssignmentLocation({
+      tenantId,
+      user: faculty,
+      organizationUnitId,
+      label: 'The selected Teacher',
+    });
   }
   if (Array.isArray(assessmentCreatorUserIds) && assessmentCreatorUserIds.length) {
     const uniqueCreatorIds = [...new Set(assessmentCreatorUserIds.map(String))];
-    const creatorCount = await User.countDocuments({
+    const creators = await User.find({
       _id: { $in: uniqueCreatorIds },
       tenantId,
       status: 'ACTIVE',
       $or: [{ role: 'EXAM_CREATOR' }, { roles: 'EXAM_CREATOR' }],
-    });
-    if (creatorCount !== uniqueCreatorIds.length) throw badRequest('Every assigned assessment creator must be an active Exam Creator in this tenant.');
+    }).select('_id primaryOrganizationUnitId organizationUnitAccess').lean();
+    if (creators.length !== uniqueCreatorIds.length) throw badRequest('Every assigned assessment creator must be an active Exam Creator in this tenant.');
+    await Promise.all(creators.map((creator) => assertStaffAssignmentLocation({
+      tenantId,
+      user: creator,
+      organizationUnitId,
+      label: 'The selected Exam Creator',
+    })));
   }
   return { program, curriculum };
 };

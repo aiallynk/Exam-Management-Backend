@@ -1,17 +1,18 @@
 import { normalizeQuestionType } from './questionTypeRegistry.js';
 
-// Source-Grounded AI generation — "always fulfil the request" helper
-// (Blueprint §4C). The grounded producer (candidatePoolOrchestratorService)
-// deliberately returns FEWER questions than asked rather than inventing
-// unsupported content. For the SELECTED_CONTEXT / AUTO_CONTEXT modes the
-// route then tops up the shortfall on the same topic, using the retrieved
-// source text as context. This module is the pure per-type shortfall math,
-// extracted so it is unit-testable without a DB or an AI provider.
+// Source-Grounded AI generation shortfall helpers. The grounded producer
+// deliberately returns fewer questions than asked rather than inventing
+// unsupported material. Only explicitly non-strict modes may attempt a
+// separately-labelled AI supplement; Strict Source always returns the
+// evidence-backed shortfall unchanged.
 
 const toCount = (value) => {
   const n = Number.parseInt(value, 10);
   return Number.isFinite(n) && n > 0 ? n : 0;
 };
+
+export const canGenerateAiSupplement = (contextMode) =>
+  ['SELECTED_CONTEXT', 'AUTO_CONTEXT'].includes(String(contextMode || '').toUpperCase());
 
 /**
  * Normalize a `[{ type, count }]` distribution into a `{ TYPE: count }` map,

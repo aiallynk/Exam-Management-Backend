@@ -1,7 +1,7 @@
 import mongoose from 'mongoose';
 
 // One candidate's complete scanned answer booklet — Master Phase 4. See
-// docs/XAMIGO_V2_OFFLINE_EVALUATION_INSPECTION.md. The original file
+// DOCS/history/XAMIGO_V2_OFFLINE_EVALUATION_INSPECTION.md. The original file
 // itself lives in S3 (services/storage/imageStorage.js); only its
 // reference/checksum is stored here, matching the existing convention for
 // question images.

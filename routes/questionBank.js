@@ -11,7 +11,7 @@ import { resolveAcademicVisibility } from '../services/academicAccessService.js'
 import { hasRole } from '../utils/userRoles.js';
 import { BLOOM_LEVELS } from '../utils/cognitiveDemand.js';
 
-// Canonical Question Bank — see docs/XAMIGO_V2_ARCHITECTURE_CONVERGENCE_MAP.md
+// Canonical Question Bank — see DOCS/architecture/XAMIGO_V2_ARCHITECTURE_CONVERGENCE_MAP.md
 // Part 5. This is content authoring/review; MATERIALIZING an approved
 // version into a real exam Question deliberately reuses the existing,
 // already-tested `POST /exams/:examId/questions` creation path in

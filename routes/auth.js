@@ -148,7 +148,9 @@ const ensureTrialAdminRole = async (user) => {
 
   if (!isSelfSignupOwner) return user;
 
+  const existingRoles = Array.isArray(user.roles) && user.roles.length ? user.roles : [user.role];
   user.role = 'TENANT_ADMIN';
+  user.roles = Array.from(new Set([...existingRoles, 'TENANT_ADMIN']));
   await user.save();
   return user;
 };
@@ -777,7 +779,7 @@ router.post(
         isMatch = await verifyPasswordSafely(user, password);
         loginProfiler.mark('password_verification_done', { isMatch });
       } catch (passwordError) {
-        console.error('[AUTH][LOGIN] Password verification failed:', passwordError?.message || passwordError);
+        console.error('[AUTH][LOGIN] Password verification failed');
         loginProfiler.finish('invalid_credentials', {
           reason: 'password_verification_error',
           statusCode: 401,

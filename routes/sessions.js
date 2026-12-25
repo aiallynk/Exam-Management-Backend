@@ -14,6 +14,7 @@ import {
   canCandidateAccessSession,
   hasExamPermission,
 } from '../middleware/examPermissions.js';
+import { hasRole, hasAnyRole } from '../utils/userRoles.js';
 import { body, validationResult } from 'express-validator';
 import { generateSessionQRCode } from '../services/qrService.js';
 import { assignQuestionPaperToStudent } from '../services/sessionAssignment.js';
@@ -298,7 +299,7 @@ router.get('/', requireAuth, requireTenant, enforceTenantBoundaries, async (req,
     }
 
     // Filter based on exam permissions
-    if (req.user.role === 'SUPER_ADMIN' || req.user.role === 'EXAM_CREATOR') {
+    if (hasAnyRole(req.user, ['SUPER_ADMIN', 'EXAM_CREATOR'])) {
       // Admins see all sessions in their scope
       if (isActive !== undefined) {
         filter.isActive = isActive === 'true';
@@ -428,11 +429,20 @@ router.get('/:sessionId/candidates', requireAuth, requireTenant, enforceTenantBo
       return res.status(404).json({ error: 'Session not found' });
     }
 
+    // Tenant safety guard
+    if (
+      req.user?.tenantId &&
+      session.tenantId &&
+      String(req.user.tenantId) !== String(session.tenantId)
+    ) {
+      return res.status(403).json({ error: 'Forbidden - Session belongs to different tenant' });
+    }
+
     const examId = session.examId?._id || session.examId;
 
     // Only EXAM_CREATOR / TENANT_ADMIN / SUPER_ADMIN may list candidates
     const canCreateSession = await hasExamPermission(req.user._id, examId, 'CREATE_SESSION');
-    if (!canCreateSession && req.user.role !== 'SUPER_ADMIN' && req.user.role !== 'TENANT_ADMIN' && req.user.role !== 'EXAM_CREATOR') {
+    if (!canCreateSession && !hasAnyRole(req.user, ['SUPER_ADMIN', 'TENANT_ADMIN', 'EXAM_CREATOR'])) {
       return res.status(403).json({ error: 'Access denied' });
     }
 
@@ -618,7 +628,7 @@ router.get('/:sessionId', requireAuth, requireTenant, enforceTenantBoundaries, a
     }
 
     const canAttempt =
-      req.user.role === 'CANDIDATE'
+      hasRole(req.user, 'CANDIDATE')
         ? await canCandidateAccessSession(req.user._id, session)
         : await hasExamPermission(req.user._id, session.examId._id, 'ATTEMPT_EXAM');
     const canCreateSession = await hasExamPermission(req.user._id, session.examId._id, 'CREATE_SESSION');
@@ -732,9 +742,19 @@ router.post(
       if (!exam) {
         return res.status(404).json({ error: 'Exam not found' });
       }
+      // A newly created AI-assisted assessment remains an inactive authoring
+      // draft until the exam route validates and finalizes its persisted
+      // paper/section/question structure. Historic active exams have no
+      // publicationState and continue through this path unchanged.
+      if (!exam.isActive || ['DRAFT', 'VALIDATED'].includes(exam.publicationState)) {
+        return res.status(409).json({
+          error: 'This assessment is still in authoring and cannot have a session until finalization succeeds.',
+          publicationState: exam.publicationState || 'INACTIVE',
+        });
+      }
       // Check if user has CREATE_SESSION permission for this exam
       const canCreateSession = await hasExamPermission(req.user._id, examId, 'CREATE_SESSION');
-      if (!canCreateSession && req.user.role !== 'SUPER_ADMIN' && req.user.role !== 'EXAM_CREATOR') {
+      if (!canCreateSession && !hasAnyRole(req.user, ['SUPER_ADMIN', 'EXAM_CREATOR'])) {
         return res.status(403).json({ error: 'You do not have permission to create sessions for this exam' });
       }
 
@@ -903,7 +923,7 @@ router.put(
         session.examId,
         'CREATE_SESSION'
       );
-      if (!canCreateSession && req.user.role !== 'SUPER_ADMIN' && req.user.role !== 'EXAM_CREATOR') {
+      if (!canCreateSession && !hasAnyRole(req.user, ['SUPER_ADMIN', 'EXAM_CREATOR'])) {
         return res.status(403).json({
           error: 'You do not have permission to update this session',
         });
@@ -1063,8 +1083,7 @@ router.delete(
       );
       if (
         !canCreateSession &&
-        req.user.role !== 'SUPER_ADMIN' &&
-        req.user.role !== 'EXAM_CREATOR'
+        !hasAnyRole(req.user, ['SUPER_ADMIN', 'EXAM_CREATOR'])
       ) {
         return res.status(403).json({
           error: 'You do not have permission to delete this session',
@@ -1102,7 +1121,7 @@ router.get('/validate/:qrCode', requireAuth, async (req, res, next) => {
     }
 
     const canAttempt =
-      req.user.role === 'CANDIDATE'
+      hasRole(req.user, 'CANDIDATE')
         ? await canCandidateAccessSession(req.user._id, session)
         : await hasExamPermission(req.user._id, session.examId._id, 'ATTEMPT_EXAM');
     if (!canAttempt) {
@@ -1149,7 +1168,7 @@ router.get('/manual-token/:token', requireAuth, async (req, res, next) => {
     }
 
     const canAttempt =
-      req.user.role === 'CANDIDATE'
+      hasRole(req.user, 'CANDIDATE')
         ? await canCandidateAccessSession(req.user._id, session)
         : await hasExamPermission(req.user._id, session.examId._id, 'ATTEMPT_EXAM');
     if (!canAttempt) {

@@ -198,9 +198,7 @@ const resolveAutomationActor = async () => {
     if (configuredUser?._id) {
       return configuredUser._id;
     }
-    console.warn(
-      `[auto-backup] AUTO_TENANT_BACKUP_CREATED_BY_USER_ID is set but user was not found: ${configuredUserId}`
-    );
+    console.warn('[auto-backup] Configured automation actor was not found');
   }
 
   const activeSuperAdmin = await User.findOne({

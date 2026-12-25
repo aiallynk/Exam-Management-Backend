@@ -7,7 +7,7 @@ import mongoose from 'mongoose';
 // need. `questionId` is kept as the field name for `Question` subjects
 // (unchanged since Phase 2) so no re-migration is needed for embeddings
 // already computed; `questionVersionId` is new, for the canonical bank
-// (Part 5/6 convergence — see docs/XAMIGO_V2_ARCHITECTURE_CONVERGENCE_MAP.md).
+// (Part 5/6 convergence — see DOCS/architecture/XAMIGO_V2_ARCHITECTURE_CONVERGENCE_MAP.md).
 // Exactly one of the two must be set.
 const QuestionEmbeddingSchema = new mongoose.Schema({
   tenantId: { type: mongoose.Schema.Types.ObjectId, ref: 'Tenant', required: true, index: true },

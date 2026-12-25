@@ -11,6 +11,34 @@ import { expandOrganizationUnits, narrowAcademicFilterByOrganization } from './o
 
 const id = (value) => value == null ? '' : String(value);
 const uniqueIds = (values = []) => [...new Set(values.filter(Boolean).map(id))];
+const explicitOrganizationUnitIds = (user) => uniqueIds([
+  user?.primaryOrganizationUnitId,
+  ...(Array.isArray(user?.organizationUnitAccess)
+    ? user.organizationUnitAccess.map((entry) => entry?.organizationUnitId || entry)
+    : []),
+]);
+
+// A staff member's home location and explicit delegated locations form the
+// outer boundary for role-derived assignments. An old cross-location
+// CourseOffering must not keep widening access after assignment validation
+// became stricter.
+const resolveStaffOrganizationUnitScope = async (user) => {
+  const roots = explicitOrganizationUnitIds(user);
+  if (!roots.length) return [];
+  const activeRoots = await OrganizationUnit.find({
+    tenantId: user.tenantId,
+    _id: { $in: roots },
+    status: 'ACTIVE',
+  }).select('_id').lean();
+  if (!activeRoots.length) return [];
+  const expanded = await expandOrganizationUnits(user.tenantId, activeRoots.map((unit) => unit._id));
+  const activeUnits = await OrganizationUnit.find({
+    tenantId: user.tenantId,
+    _id: { $in: expanded },
+    status: 'ACTIVE',
+  }).select('_id').lean();
+  return uniqueIds(activeUnits.map((unit) => unit._id));
+};
 
 export class AcademicAccessError extends Error {
   constructor(status, message) {
@@ -64,7 +92,15 @@ export async function resolveAcademicVisibility(rawUser) {
     const offeringScope = hasRole(user, 'TEACHER')
       ? { facultyUserId: user._id }
       : { assessmentCreatorUserIds: user._id };
-    offeringDocs = await CourseOffering.find({ tenantId, ...offeringScope, status: 'ACTIVE' }).lean();
+    const authorizedOrganizationUnitIds = await resolveStaffOrganizationUnitScope(user);
+    offeringDocs = authorizedOrganizationUnitIds.length
+      ? await CourseOffering.find({
+        tenantId,
+        ...offeringScope,
+        status: 'ACTIVE',
+        organizationUnitId: { $in: authorizedOrganizationUnitIds },
+      }).lean()
+      : [];
     organizationUnitIds = uniqueIds(offeringDocs.map((item) => item.organizationUnitId));
     programIds = uniqueIds(offeringDocs.map((item) => item.programId));
   } else {
@@ -176,7 +212,13 @@ export async function canOperateExam(rawUser, examOrId) {
     ? examOrId
     : await Exam.findOne({ _id: examOrId, tenantId: user?.tenantId }).lean();
   if (!user || !exam || id(user.tenantId) !== id(exam.tenantId)) return false;
-  if (isStaffExamOwner(user, exam)) return true;
+  if (isStaffExamOwner(user, exam)) {
+    // Ownership is not a cross-location override for normal staff. A tenant
+    // administrator returned above remains tenant-wide by design.
+    const examOrganizationUnitId = exam.academicContext?.organizationUnitId;
+    const staffOrganizationUnitIds = await resolveStaffOrganizationUnitScope(user);
+    if (!examOrganizationUnitId || staffOrganizationUnitIds.includes(id(examOrganizationUnitId))) return true;
+  }
   if (hasAnyRole(user, OPERATING_STAFF_ROLES)) {
     const creatorParticipant = await ExamParticipant.exists({
       examId: exam._id,
@@ -187,11 +229,14 @@ export async function canOperateExam(rawUser, examOrId) {
     if (creatorParticipant) return true;
   }
   if (hasRole(user, 'TEACHER') && exam.academicContext?.courseOfferingId) {
+    const staffOrganizationUnitIds = await resolveStaffOrganizationUnitScope(user);
+    if (!staffOrganizationUnitIds.length) return false;
     return Boolean(await CourseOffering.exists({
       _id: exam.academicContext.courseOfferingId,
       tenantId: user.tenantId,
       facultyUserId: user._id,
       status: 'ACTIVE',
+      organizationUnitId: { $in: staffOrganizationUnitIds },
     }));
   }
   if (hasRole(user, 'ACADEMIC_ADMIN')) {
@@ -207,10 +252,13 @@ export async function canOperateExam(rawUser, examOrId) {
 export async function canAuthorInCourseOffering(rawUser, courseOfferingId) {
   const user = await loadCurrentUser(rawUser);
   if (!user || !hasRole(user, 'EXAM_CREATOR') || !courseOfferingId) return false;
+  const staffOrganizationUnitIds = await resolveStaffOrganizationUnitScope(user);
+  if (!staffOrganizationUnitIds.length) return false;
   return Boolean(await CourseOffering.exists({
     _id: courseOfferingId,
     tenantId: user.tenantId,
     status: 'ACTIVE',
+    organizationUnitId: { $in: staffOrganizationUnitIds },
     $or: [
       { assessmentCreatorUserIds: user._id },
       ...(hasRole(user, 'TEACHER') ? [{ facultyUserId: user._id }] : []),

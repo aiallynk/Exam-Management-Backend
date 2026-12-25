@@ -1,6 +1,7 @@
 import express from 'express';
 import { requireAuth } from '../middleware/auth.js';
 import { requireRole } from '../middleware/roles.js';
+import { hasAnyRole, hasRole } from '../utils/userRoles.js';
 import { requireTenant, enforceTenantBoundaries } from '../middleware/multiTenant.js';
 import { hasExamPermission, requireExamPermission } from '../middleware/examPermissions.js';
 import { body, validationResult } from 'express-validator';
@@ -495,9 +496,9 @@ router.post(
       }
 
       // Check permission (TENANT_ADMIN or EXAM_CREATOR)
-      const canManagePackageRole = ['TENANT_ADMIN', 'EXAM_CREATOR'].includes(req.user.role);
+      const canManagePackageRole = hasAnyRole(req.user, ['TENANT_ADMIN', 'EXAM_CREATOR']);
       const hasCreatePermission = await hasExamPermission(req.user._id, examId, 'CREATE_SESSION');
-      const canCreate = canManagePackageRole && (req.user.role === 'TENANT_ADMIN' || hasCreatePermission);
+      const canCreate = canManagePackageRole && (hasRole(req.user, 'TENANT_ADMIN') || hasCreatePermission);
 
       if (!canCreate) {
         console.error(`[Package Generation] Permission denied for user ${req.user._id} on exam ${examId}`);
@@ -700,7 +701,7 @@ router.get(
         });
       }
 
-      const isPackageManagerRole = ['EXAM_CREATOR', 'TENANT_ADMIN'].includes(req.user.role);
+      const isPackageManagerRole = hasAnyRole(req.user, ['EXAM_CREATOR', 'TENANT_ADMIN']);
       if (isPackageManagerRole) {
         if (
           req.user.role !== 'SUPER_ADMIN' &&
@@ -864,10 +865,10 @@ router.get(
       }
 
       // Check if user is admin (for canGenerate flag)
-      const isAdmin = req.user.role === 'EXAM_CREATOR' || req.user.role === 'TENANT_ADMIN';
+      const isAdmin = hasAnyRole(req.user, ['EXAM_CREATOR', 'TENANT_ADMIN']);
       const canGenerate = isAdmin && (
         await hasExamPermission(req.user._id, examId, 'CREATE_SESSION') ||
-        req.user.role === 'TENANT_ADMIN'
+        hasRole(req.user, 'TENANT_ADMIN')
       );
 
       // Check if question papers exist (for status info)
@@ -956,7 +957,7 @@ router.get(
         });
       }
 
-      const isPackageManagerRole = ['EXAM_CREATOR', 'TENANT_ADMIN'].includes(req.user.role);
+      const isPackageManagerRole = hasAnyRole(req.user, ['EXAM_CREATOR', 'TENANT_ADMIN']);
       if (isPackageManagerRole) {
         if (req.user.role !== 'SUPER_ADMIN' && examTenantId !== userTenantId) {
           return res.status(403).json({ error: 'Access denied' });
@@ -1338,9 +1339,9 @@ router.post(
       }
 
       // Check permission (TENANT_ADMIN or EXAM_CREATOR)
-      const canManagePackageRole = ['TENANT_ADMIN', 'EXAM_CREATOR'].includes(req.user.role);
+      const canManagePackageRole = hasAnyRole(req.user, ['TENANT_ADMIN', 'EXAM_CREATOR']);
       const hasCreatePermission = await hasExamPermission(req.user._id, examId, 'CREATE_SESSION');
-      const canCreate = canManagePackageRole && (req.user.role === 'TENANT_ADMIN' || hasCreatePermission);
+      const canCreate = canManagePackageRole && (hasRole(req.user, 'TENANT_ADMIN') || hasCreatePermission);
 
       if (!canCreate) {
         return res.status(403).json({ error: 'You do not have permission to regenerate exam packages' });

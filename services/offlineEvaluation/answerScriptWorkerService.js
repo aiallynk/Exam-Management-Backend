@@ -1,13 +1,16 @@
-import IORedis from 'ioredis';
 import { Worker, DelayedError } from 'bullmq';
 import offlineEvaluationConfig from '../../config/offlineEvaluationConfig.js';
+import { getRedisUrl, createRedisConnection } from '../../config/redisConnection.js';
 import { ANSWER_SCRIPT_QUEUE } from './answerScriptQueueService.js';
+import { startAnswerScriptStaleSweep } from './answerScriptStaleSweep.js';
+import { readOnDemandWorkerState } from '../jobs/supervisorState.js';
 import { executeAnswerScriptJob, markAnswerScriptJobPermanentlyFailed } from './answerScriptJobHandlers.js';
 import { logError } from '../../utils/logger.js';
-import AnswerScript from '../../models/AnswerScript.js';
 
 const PREFIX = process.env.JOB_QUEUE_PREFIX || 'xamigo';
-const PERMIT_TTL_MS = Math.max(offlineEvaluationConfig.STALE_AFTER_MS, 60_000);
+// Short and renewed while the job runs, so permits held by a killed worker
+// free themselves in a minute instead of stalling that uploader for ten.
+const PERMIT_TTL_MS = 60_000;
 const HEARTBEAT_TTL_SECONDS = 60;
 const workers = [];
 let redis;
@@ -49,8 +52,13 @@ const acquirePermit = async (job, resourceClass) => Number(await redis.eval(
 
 const releasePermit = async (job, resourceClass) => redis.eval(releaseScript, 2, ...permitKeys(job, resourceClass));
 
+const renewPermit = (job, resourceClass) => setInterval(() => {
+  void Promise.all(permitKeys(job, resourceClass).map((key) => redis.pexpire(key, PERMIT_TTL_MS)))
+    .catch((error) => logError(error, { context: 'answerScriptWorker.renewPermit', jobId: job.id }));
+}, PERMIT_TTL_MS / 3);
+
 const createWorker = ({ queueName, resourceClass, concurrency, limiter }) => {
-  const connection = new IORedis(process.env.REDIS_URL, { maxRetriesPerRequest: null, enableReadyCheck: false });
+  const connection = createRedisConnection(`answer-script-worker-${resourceClass}`);
   const worker = new Worker(
     queueName,
     async (job, token) => {
@@ -61,9 +69,11 @@ const createWorker = ({ queueName, resourceClass, concurrency, limiter }) => {
         await job.moveToDelayed(Date.now() + 750 + Math.floor(Math.random() * 500), token);
         throw new DelayedError();
       }
+      const renewal = renewPermit(job, resourceClass);
       try {
         return await executeAnswerScriptJob(job);
       } finally {
+        clearInterval(renewal);
         await releasePermit(job, resourceClass).catch((error) => logError(error, { context: 'answerScriptWorker.releasePermit', jobId: job.id }));
       }
     },
@@ -78,7 +88,8 @@ const createWorker = ({ queueName, resourceClass, concurrency, limiter }) => {
     if (error instanceof DelayedError) return;
     logError(error, { context: 'answerScriptWorker.failed', queueName, jobId: job?.id, stage: job?.name });
     const attempts = Number(job?.opts?.attempts || 1);
-    if (Number(job?.attemptsMade || 0) >= attempts) await markAnswerScriptJobPermanentlyFailed(job, error);
+    // A job that stalled too often fails as unrecoverable before using up its attempts.
+    if (error?.name === 'UnrecoverableError' || Number(job?.attemptsMade || 0) >= attempts) await markAnswerScriptJobPermanentlyFailed(job, error);
   });
   workers.push(worker);
   return worker;
@@ -89,9 +100,9 @@ const touchHeartbeat = async () => {
 };
 
 export const startAnswerScriptWorkers = () => {
-  if (!process.env.REDIS_URL) throw new Error('REDIS_URL is required for answer-script workers.');
+  if (!getRedisUrl()) throw new Error('REDIS_URL is required for answer-script workers.');
   if (workers.length) return workers;
-  redis = new IORedis(process.env.REDIS_URL, { maxRetriesPerRequest: null, enableReadyCheck: false });
+  redis = createRedisConnection('answer-script-worker-permits');
   createWorker({
     queueName: ANSWER_SCRIPT_QUEUE.DOCUMENT,
     resourceClass: 'document',
@@ -109,27 +120,20 @@ export const startAnswerScriptWorkers = () => {
     concurrency: offlineEvaluationConfig.RENDER_CONCURRENCY,
   });
   heartbeatTimer = setInterval(() => void touchHeartbeat().catch((error) => logError(error, { context: 'answerScriptWorker.heartbeat' })), 15_000);
-  staleSweepTimer = setInterval(() => {
-    const staleBefore = new Date(Date.now() - offlineEvaluationConfig.STALE_AFTER_MS);
-    void AnswerScript.updateMany(
-      {
-        status: { $in: ['NORMALIZING', 'IDENTIFYING_CANDIDATE', 'EXTRACTING', 'SEGMENTING', 'EVALUATING', 'FINALIZING'] },
-        'processingMeta.heartbeatAt': { $lt: staleBefore },
-      },
-      { $set: { status: 'STALE', statusReason: 'Worker heartbeat expired. Retry resumes from the persisted stage checkpoint.' } },
-    ).catch((error) => logError(error, { context: 'answerScriptWorker.staleSweep' }));
-  }, 60_000);
+  staleSweepTimer = startAnswerScriptStaleSweep();
   void touchHeartbeat();
   return workers;
 };
 
 export const getAnswerScriptWorkerHeartbeat = async () => {
-  if (!process.env.REDIS_URL) return { status: 'UNAVAILABLE', lastSeenAt: null };
-  const client = redis || new IORedis(process.env.REDIS_URL, { maxRetriesPerRequest: null, enableReadyCheck: false });
+  if (!getRedisUrl()) return { status: 'UNAVAILABLE', lastSeenAt: null };
+  const client = redis || createRedisConnection('answer-script-worker-permits');
   const value = await client.get(`${PREFIX}:answer-script-worker:heartbeat`);
+  const fresh = Boolean(value) && Date.now() - new Date(value).getTime() <= 45_000;
+  const onDemand = fresh ? null : await readOnDemandWorkerState(client, 'answer-script');
   if (!redis) await client.quit();
-  if (!value) return { status: 'STALE', lastSeenAt: null };
-  return { status: Date.now() - new Date(value).getTime() <= 45_000 ? 'HEALTHY' : 'STALE', lastSeenAt: value };
+  if (onDemand === 'idle') return { status: 'IDLE', lastSeenAt: value || null };
+  return { status: fresh ? 'HEALTHY' : 'STALE', lastSeenAt: value || null };
 };
 
 export const stopAnswerScriptWorkers = async () => {

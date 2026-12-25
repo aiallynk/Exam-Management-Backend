@@ -24,6 +24,9 @@ const normalizeString = (value) => {
   return String(value).trim();
 };
 
+export const isRapidApiHostname = (hostname) =>
+  hostname === 'rapidapi.com' || hostname.endsWith('.rapidapi.com');
+
 const judge0Client = axios.create({
   baseURL: config.judge0BaseUrl,
   timeout: Math.max(Number(config.judge0PollingIntervalMs || 1000) * 5, 10000),
@@ -39,7 +42,7 @@ const getJudge0Headers = () => {
   try {
     const parsedUrl = new URL(config.judge0BaseUrl);
     judge0Host = parsedUrl.host;
-    isRapidApi = judge0Host.endsWith('rapidapi.com');
+    isRapidApi = isRapidApiHostname(parsedUrl.hostname.toLowerCase());
   } catch {
     // Ignore invalid base URL parsing.
   }

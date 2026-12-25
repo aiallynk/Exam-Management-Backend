@@ -2,7 +2,7 @@ import mongoose from 'mongoose';
 
 // The organization hierarchy (Tenant -> ... -> Department) is deliberately
 // separate from the academic hierarchy (Program -> Curriculum -> Period ->
-// Course) — see docs/XAMIGO_V2_ARCHITECTURE_CONVERGENCE_MAP.md Part "ORGANIZATION MODEL".
+// Course) — see DOCS/architecture/XAMIGO_V2_ARCHITECTURE_CONVERGENCE_MAP.md Part "ORGANIZATION MODEL".
 // A Tenant remains the commercial/security boundary; everything below is
 // self-referential inside one tenant so a university/college/department
 // tree (or a school-group/branch tree, or a training-centre tree) can be

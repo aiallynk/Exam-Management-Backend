@@ -102,14 +102,20 @@ router.put(
 
 // Upload own profile picture (any authenticated user). Also used, for a
 // Tenant Admin, as the last-resort institutional-paper logo source.
-const avatarUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 4 * 1024 * 1024 } });
+const AVATAR_ALLOWED_EXTENSIONS = ['.png', '.jpg', '.jpeg', '.webp'];
+const avatarUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 4 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    const ext = (file.originalname || '').match(/\.[^.]+$/)?.[0]?.toLowerCase() || '';
+    if (AVATAR_ALLOWED_EXTENSIONS.includes(ext)) return cb(null, true);
+    cb(new Error('Picture must be PNG, JPG or WEBP.'));
+  },
+});
 router.post('/profile/picture', requireAuth, avatarUpload.single('picture'), async (req, res, next) => {
   try {
     if (!req.file?.buffer?.length) return res.status(400).json({ error: 'No image uploaded.' });
     const ext = (req.file.originalname || '').match(/\.[^.]+$/)?.[0]?.toLowerCase() || '.png';
-    if (!['.png', '.jpg', '.jpeg', '.webp'].includes(ext)) {
-      return res.status(400).json({ error: 'Picture must be PNG, JPG or WEBP.' });
-    }
     const stored = await putImage({
       tenantId: req.user.tenantId || 'platform',
       category: 'avatars',

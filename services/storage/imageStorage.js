@@ -7,9 +7,8 @@
  * existing DB records and callers that only deal in `/uploads/...` strings
  * don't need to change — see urlToKey/keyToUrl for the bijection.
  *
- * The only file (besides the separate, DB-configured
- * services/backup/s3StorageProvider.js) that imports @aws-sdk/client-s3 for
- * image storage.
+ * The only file (besides services/backup/s3StorageProvider.js, which reuses
+ * these same S3_* credentials) that imports @aws-sdk/client-s3 for image storage.
  */
 import {
   S3Client,

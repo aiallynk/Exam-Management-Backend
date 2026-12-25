@@ -230,6 +230,25 @@ const ContextSourceSchema = new mongoose.Schema(
       default: 0,
       min: 0,
     },
+    // Timings are additive operational metadata. They contain durations and
+    // counts only — never extracted document text, embeddings, hashes or
+    // provider prompts. A READY source is deliberately not reprocessed just
+    // to populate these values.
+    processingPerformance: {
+      type: mongoose.Schema.Types.Mixed,
+      default: undefined,
+    },
+    // AI classification is deliberately suggestion-only. Educator-entered
+    // chapter/unit/topic/type/scope data always remains authoritative until a
+    // person explicitly applies a suggestion in the Content Library UI.
+    detectedMetadata: {
+      type: mongoose.Schema.Types.Mixed,
+      default: undefined,
+    },
+    metadataEnrichedAt: {
+      type: Date,
+      default: null,
+    },
     chunkCount: {
       type: Number,
       default: 0,

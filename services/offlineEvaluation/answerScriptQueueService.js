@@ -1,7 +1,9 @@
-import IORedis from 'ioredis';
 import { Queue } from 'bullmq';
 import offlineEvaluationConfig from '../../config/offlineEvaluationConfig.js';
 import { QUEUE_MODE, getQueueMode } from '../jobs/jobDispatcherService.js';
+import { getRedisUrl, createRedisConnection } from '../../config/redisConnection.js';
+import { ANSWER_SCRIPT_QUEUE } from '../jobs/queueNames.js';
+import { removeFinishedJob } from '../jobs/finishedJobCleanup.js';
 
 export const ANSWER_SCRIPT_JOB = Object.freeze({
   NORMALIZE: 'ANSWER_SCRIPT_NORMALIZE',
@@ -13,11 +15,7 @@ export const ANSWER_SCRIPT_JOB = Object.freeze({
   RENDER: 'ANSWER_SCRIPT_RENDER',
 });
 
-export const ANSWER_SCRIPT_QUEUE = Object.freeze({
-  DOCUMENT: 'xamigo-answer-script-document',
-  AI: 'xamigo-answer-script-ai',
-  RENDER: 'xamigo-answer-script-render',
-});
+export { ANSWER_SCRIPT_QUEUE };
 
 const queueForStage = (stage) => {
   if ([ANSWER_SCRIPT_JOB.NORMALIZE, ANSWER_SCRIPT_JOB.SEGMENT].includes(stage)) return ANSWER_SCRIPT_QUEUE.DOCUMENT;
@@ -30,8 +28,8 @@ const queues = new Map();
 
 const redisConnection = () => {
   if (!connection) {
-    if (!process.env.REDIS_URL) return null;
-    connection = new IORedis(process.env.REDIS_URL, { maxRetriesPerRequest: null, enableReadyCheck: false });
+    if (!getRedisUrl()) return null;
+    connection = createRedisConnection('answer-script-queue');
   }
   return connection;
 };
@@ -58,6 +56,9 @@ const safeId = (value) => String(value || 'all').replace(/[^a-zA-Z0-9_-]/g, '-')
 
 export const enqueueAnswerScriptStage = async ({
   stage, answerScriptId, tenantId, uploaderId, batchId, scopeId = 'all', version = 1, delay = 0,
+  // Set by user-initiated re-runs. Pipeline transitions leave it off so a
+  // finished stage is not repeated by a second sibling job.
+  replaceFinished = false,
 }) => {
   if (!Object.values(ANSWER_SCRIPT_JOB).includes(stage)) throw new Error(`Unsupported answer-script stage: ${stage}`);
   const mode = getQueueMode();
@@ -70,7 +71,22 @@ export const enqueueAnswerScriptStage = async ({
   if (mode === QUEUE_MODE.DURABLE_QUEUE) {
     const queue = getQueue(queueForStage(stage));
     if (!queue) throw Object.assign(new Error('The durable answer-sheet queue is unavailable.'), { statusCode: 503, code: 'ANSWER_SCRIPT_QUEUE_UNAVAILABLE' });
-    await queue.add(stage, data, { jobId, delay: Math.max(0, Number(delay || 0)) });
+    // Fail fast when Redis is unreachable instead of blocking on a command
+    // that ioredis would hold until the HTTP request times out.
+    if (connection && !['ready', 'connecting', 'connect', 'reconnecting'].includes(connection.status)) {
+      throw Object.assign(new Error('The durable answer-sheet queue is unavailable.'), { statusCode: 503, code: 'ANSWER_SCRIPT_QUEUE_UNAVAILABLE' });
+    }
+    const enqueueTimeoutMs = Number(process.env.JOB_ENQUEUE_TIMEOUT_MS || 5000);
+    await Promise.race([
+      (async () => {
+        await removeFinishedJob(queue, jobId, { includeCompleted: replaceFinished });
+        await queue.add(stage, data, { jobId, delay: Math.max(0, Number(delay || 0)) });
+      })(),
+      new Promise((_, reject) => setTimeout(
+        () => reject(Object.assign(new Error('Timed out enqueuing answer-sheet job — the queue is unavailable.'), { statusCode: 503, code: 'ANSWER_SCRIPT_QUEUE_UNAVAILABLE' })),
+        enqueueTimeoutMs,
+      )),
+    ]);
     return { jobId, mode, status: 'QUEUED', queue: queue.name };
   }
   if (mode === QUEUE_MODE.UNAVAILABLE) {

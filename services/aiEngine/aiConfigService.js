@@ -61,7 +61,8 @@ let cachedRuntime = null;
 let cachedModels = null;
 
 const RETIRED_OPENAI_MODELS = new Map([
-  ['gpt-4o', 'gpt-5.6-luna-medium'],
+  ['gpt-4o', 'gpt-5.6-luna'],
+  ['gpt-5.6-luna-medium', 'gpt-5.6-luna'],
 ]);
 
 const RETIRED_GEMINI_MODELS = new Map([

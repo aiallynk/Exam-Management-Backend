@@ -30,7 +30,7 @@ const sanitizeBloomLevel = (value) => {
   return BLOOM_LEVELS.includes(token) ? token : undefined;
 };
 
-const OPENAI_MODEL = config.openaiQuestionModel || config.openaiModel || 'gpt-5.6-luna-medium';
+const OPENAI_MODEL = config.openaiQuestionModel || config.openaiModel || 'gpt-5.6-luna';
 
 // Re-export for backward compatibility — canonical client lives in aiEngine/openaiClient.js
 export { getOpenAIClient };
@@ -1668,6 +1668,12 @@ export const generateQuestions = async (params) => {
     userId = null,
     requireProviderExactDistribution = false,
     distributionFillDepth = 0,
+    // When this generation is part of a durable AIGenerationRun (including a
+    // non-strict source-grounded topic supplement), tag every provider call so
+    // its tokens roll up to that run and its usage row is excluded from the
+    // legacy usage-derived quota term (authoritative quota comes from the run).
+    generationRunId = null,
+    generationSubOperation = null,
   } = params;
 
   const trackingContext = resolveTrackingContext({ tenantId, userId, metadata });
@@ -1697,7 +1703,10 @@ export const generateQuestions = async (params) => {
 
   // Validate count
   const questionCount = parseInt(count, 10);
-  const minimumQuestionCount = distributionFillDepth > 0 ? 1 : 5;
+  // The product contract is one through fifty questions. A one-question
+  // request follows the same provider/validation flow; it is not a local
+  // fallback or a special UI-only path.
+  const minimumQuestionCount = 1;
   if (isNaN(questionCount) || questionCount < minimumQuestionCount || questionCount > 50) {
     throw new Error(`Question count must be between ${minimumQuestionCount} and 50`);
   }
@@ -1932,6 +1941,8 @@ ${bloomTargets.length ? `\nCognitive demand (independent of difficulty — a HOT
           tenantId: trackingContext.tenantId,
           userId: trackingContext.userId,
           questionCount,
+          generationRunId,
+          subOperation: generationSubOperation || (generationRunId ? 'TOPIC_SUPPLEMENT' : null),
           request: {
             model: OPENAI_MODEL,
             messages: [

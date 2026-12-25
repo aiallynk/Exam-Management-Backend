@@ -6,7 +6,7 @@ import {
   probeNovelty,
   reserveNovelty,
 } from './noveltyService.js';
-import { findSemanticQuestionMatches } from './questionEmbeddingService.js';
+import { findSemanticQuestionMatches, findSemanticQuestionMatchesByEmbedding } from './questionEmbeddingService.js';
 import { logError } from '../utils/logger.js';
 
 const RECENT_USAGE_LOOKBACK_DAYS = Number(process.env.QUESTION_RECENT_USAGE_LOOKBACK_DAYS || 90);
@@ -44,7 +44,7 @@ export const recordQuestionIntelligenceSignal = async ({ tenantId, signalType, q
   }
 };
 
-export const buildQuestionFingerprint = async ({ tenantId, question, userId = null }) => {
+export const buildQuestionFingerprint = async ({ tenantId, question, userId = null, semanticEmbedding = null }) => {
   const canonical = buildCanonicalQuestionRepresentation({
     questionText: question.questionText,
     options: question.options,
@@ -52,12 +52,9 @@ export const buildQuestionFingerprint = async ({ tenantId, question, userId = nu
     questionType: question.questionType,
   });
   const exactSignature = computeExactSignature(canonical);
-  const semantic = await findSemanticQuestionMatches({
-    tenantId,
-    queryText: question.questionText,
-    limit: 5,
-    userId,
-  });
+  const semantic = Array.isArray(semanticEmbedding) && semanticEmbedding.length
+    ? await findSemanticQuestionMatchesByEmbedding({ tenantId, queryEmbedding: semanticEmbedding, limit: 5 })
+    : await findSemanticQuestionMatches({ tenantId, queryText: question.questionText, limit: 5, userId });
   return {
     exactSignature,
     semanticMatches: semantic.matches || [],
@@ -103,9 +100,10 @@ export const evaluateQuestionRepeatPolicy = async ({
   userId = null,
   policy = { exact: REPEAT_POLICIES.BLOCK, semantic: REPEAT_POLICIES.WARN, recentUsage: REPEAT_POLICIES.WARN, conceptPattern: REPEAT_POLICIES.WARN },
   courseOfferingId = null,
+  semanticEmbedding = null,
 }) => {
   const novelty = await probeNovelty({ tenantId, question, blueprint });
-  const fingerprint = await buildQuestionFingerprint({ tenantId, question, userId });
+  const fingerprint = await buildQuestionFingerprint({ tenantId, question, userId, semanticEmbedding });
 
   const outcomes = [];
   if (novelty.collision?.layer === 'EXACT') outcomes.push({ layer: 'EXACT', policy: policy.exact, detail: novelty.collision });

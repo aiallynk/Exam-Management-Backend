@@ -135,7 +135,7 @@ const registerConnectionEventHandlers = () => {
   connectionEventHandlersRegistered = true;
 };
 
-const finalizeSuccessfulConnection = async (usedSrvDnsFallback) => {
+const finalizeSuccessfulConnection = async (usedSrvDnsFallback, { seed }) => {
   registerConnectionEventHandlers();
 
   if (usedSrvDnsFallback) {
@@ -144,11 +144,13 @@ const finalizeSuccessfulConnection = async (usedSrvDnsFallback) => {
 
   console.log('✅ MongoDB connected successfully');
 
-  // Auto-create Super Admin account if it doesn't exist
-  await ensureSuperAdmin();
+  if (seed) {
+    // Auto-create Super Admin account if it doesn't exist
+    await ensureSuperAdmin();
 
-  // Auto-seed default languages if none exist
-  await ensureDefaultLanguages();
+    // Auto-seed default languages if none exist
+    await ensureDefaultLanguages();
+  }
 
   // Load persisted subscription plan catalog overrides
   try {
@@ -173,7 +175,9 @@ const finalizeSuccessfulConnection = async (usedSrvDnsFallback) => {
   }
 };
 
-export const connect = async () => {
+// `seed: false` is for on-demand workers: they reconnect often, and must not
+// re-apply SUPER_ADMIN_PASSWORD each time. The API owns seeding.
+export const connect = async ({ seed = true } = {}) => {
   const maxAttempts = Math.max(
     1,
     Number.parseInt(process.env.MONGODB_CONNECT_RETRIES || `${DEFAULT_CONNECT_RETRIES}`, 10),
@@ -189,7 +193,7 @@ export const connect = async () => {
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
       await mongoose.connect(connectionUri, MONGO_CONNECT_OPTIONS);
-      await finalizeSuccessfulConnection(usedSrvDnsFallback);
+      await finalizeSuccessfulConnection(usedSrvDnsFallback, { seed });
       return;
     } catch (error) {
       if (
@@ -204,7 +208,7 @@ export const connect = async () => {
           console.warn('⚠️  SRV lookup failed. Retrying with resolved MongoDB hosts...');
 
           await mongoose.connect(connectionUri, MONGO_CONNECT_OPTIONS);
-          await finalizeSuccessfulConnection(true);
+          await finalizeSuccessfulConnection(true, { seed });
           return;
         } catch (fallbackError) {
           console.warn('⚠️  Unable to connect using SRV DNS fallback:', fallbackError.message);
@@ -297,11 +301,18 @@ async function ensureSuperAdmin() {
       console.log('   Unique ID:', superAdmin.uniqueId);
 
       // Only log password if it was auto-generated (not from env var)
-      // This helps with initial setup but doesn't expose env-configured passwords
-      if (!isPasswordFromEnv) {
+      // This helps with initial setup but doesn't expose env-configured passwords.
+      // Never in production: console output here flows through the same stdout
+      // every deployment's log pipeline captures (container logs, journald,
+      // etc.) regardless of the pino redaction config, so a printed credential
+      // ends up durably retained in log storage, not just shown once locally.
+      if (!isPasswordFromEnv && process.env.NODE_ENV !== 'production') {
         console.log('   ⚠️  AUTO-GENERATED PASSWORD:', superAdminPassword);
         console.log('   ⚠️  Set SUPER_ADMIN_PASSWORD env var to use a custom password');
         console.log('   ⚠️  Save this password securely - it will not be shown again!');
+      } else if (!isPasswordFromEnv) {
+        console.log('   ⚠️  Auto-generated password not shown (NODE_ENV=production).');
+        console.log('   ⚠️  Set SUPER_ADMIN_PASSWORD before deploying, or use the password-reset flow to set one now.');
       } else {
         console.log('   Password configured via SUPER_ADMIN_PASSWORD environment variable');
       }

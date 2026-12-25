@@ -377,7 +377,7 @@ const decrypt = (encryptedData, key) => {
     'ExamPackageService/decrypt'
   );
   
-  const decipher = crypto.createDecipheriv(ALGORITHM, key, iv);
+  const decipher = crypto.createDecipheriv(ALGORITHM, key, iv, { authTagLength: TAG_LENGTH });
   decipher.setAuthTag(tag);
   
   let decrypted = decipher.update(encrypted);

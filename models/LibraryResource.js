@@ -60,6 +60,9 @@ const LibraryResourceSchema = new mongoose.Schema(
       isbn: { type: String, trim: true, default: '' },
       author: { type: String, trim: true, default: '' },
     },
+    // Provider-derived classification remains separate from educator-owned
+    // metadata. It is a review queue, never an automatic overwrite.
+    metadataSuggestions: { type: mongoose.Schema.Types.Mixed, default: undefined },
   },
   { timestamps: true }
 );

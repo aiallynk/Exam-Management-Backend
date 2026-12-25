@@ -1,0 +1,144 @@
+name: Xamigo release protection
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backend-test:
+    name: backend-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20.x
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+
+  security-regression:
+    name: security-regression
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20.x
+          cache: npm
+      - run: npm ci
+      - name: TENANT / AUTHORIZATION SECURITY
+        run: >-
+          node --test
+          tests/sessionCandidatesTenantIsolation.test.js
+          tests/attemptsTenantIsolation.test.js
+          tests/questionsTenantIsolation.test.js
+          tests/adminCandidatesMultiRoleTenantIsolation.test.js
+          tests/candidateMultiRoleAccess.test.js
+          tests/secureUrlFetch.test.js
+          tests/questionImportMedia.test.js
+
+  dependency-security:
+    name: dependency-security
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20.x
+          cache: npm
+      - run: npm ci
+      - run: npm run audit:production
+        env:
+          XAMIGO_AUDIT_REPORT_PATH: ${{ runner.temp }}/backend-production-audit.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: backend-production-audit
+          path: ${{ runner.temp }}/backend-production-audit.json
+          if-no-files-found: warn
+
+  secret-scan:
+    name: secret-scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  release-config-check:
+    name: release-config-check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20.x
+          cache: npm
+      - run: npm ci
+      - run: npm run validate:release-config
+        env:
+          NODE_ENV: production
+          MONGODB_URI: mongodb://127.0.0.1:27017/xamigo_release_validation
+          JWT_SECRET: release-validation-jwt-secret-not-for-production
+          JWT_REFRESH_SECRET: release-validation-refresh-secret-not-for-production
+          CORS_ORIGIN: https://frontend.release-validation.invalid
+          APP_BASE_URL: https://frontend.release-validation.invalid
+
+  tenant-isolation-e2e:
+    name: tenant-isolation-e2e
+    runs-on: ubuntu-latest
+    env:
+      XAMIGO_CI_READ_TOKEN_PRESENT: ${{ secrets.XAMIGO_CI_READ_TOKEN != '' }}
+    steps:
+      - name: Verify private sibling read access is configured
+        if: ${{ env.XAMIGO_CI_READ_TOKEN_PRESENT != 'true' }}
+        run: |
+          echo 'XAMIGO_CI_READ_TOKEN is required to read the private Exam-Management-Frontend repository.' >&2
+          echo 'Configure a fine-grained token with Contents: Read limited to that repository.' >&2
+          exit 1
+      - uses: actions/checkout@v4
+        with:
+          path: Exam-Management-Backend
+      - uses: actions/checkout@v4
+        with:
+          repository: aiallynk/Exam-Management-Frontend
+          ref: main
+          path: Exam-Management-Frontend
+          token: ${{ secrets.XAMIGO_CI_READ_TOKEN || github.token }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20.x
+          cache: npm
+          cache-dependency-path: |
+            Exam-Management-Backend/package-lock.json
+            Exam-Management-Backend/e2e/package-lock.json
+            Exam-Management-Frontend/package-lock.json
+      - run: npm ci
+        working-directory: Exam-Management-Backend
+      - run: npm ci
+        working-directory: Exam-Management-Frontend
+      - run: npm ci
+        working-directory: Exam-Management-Backend/e2e
+      - run: npx playwright install --with-deps chromium
+        working-directory: Exam-Management-Backend/e2e
+      - run: npm run test:managed -- --project=desktop-1440 tests/cross-tenant-idor-matrix.spec.js
+        working-directory: Exam-Management-Backend/e2e
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tenant-isolation-e2e-report
+          path: |
+            Exam-Management-Backend/e2e/playwright-report
+            Exam-Management-Backend/e2e/test-results
+          if-no-files-found: warn

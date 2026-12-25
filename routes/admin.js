@@ -6,6 +6,7 @@ import SystemConfig from '../models/SystemConfig.js';
 import Enrollment from '../models/academic/Enrollment.js';
 import { requireAuth } from '../middleware/auth.js';
 import { requireRole } from '../middleware/roles.js';
+import { hasAnyRole, hasRole } from '../utils/userRoles.js';
 import { buildAcademicListFilter } from '../services/academicAccessService.js';
 import { body, validationResult } from 'express-validator';
 import crypto from 'crypto';
@@ -20,6 +21,17 @@ import {
 } from '../utils/certificateTemplate.js';
 
 const router = express.Router();
+
+// Kept at the historical address so old clients receive an actionable
+// response instead of creating an unscoped User document. Candidates must be
+// created from a section/enrollment context; operational staff are provisioned
+// by Tenant Admin with a home location. The legacy implementation below is
+// intentionally unreachable and retained only until external clients have
+// migrated off this endpoint.
+router.post('/create-user', requireAuth, (req, res) => res.status(410).json({
+  error: 'This legacy user-creation endpoint is retired. Create students from a section roster so Enrollment is created, or use Tenant Admin > People for location-based staff.',
+  code: 'CONTEXTUAL_USER_CREATION_REQUIRED',
+}));
 
 // Get all candidates (tenant-scoped). ACADEMIC_ADMIN added so persona
 // features like enrollment candidate search never need to depend on the
@@ -37,8 +49,13 @@ router.get('/candidates', requireAuth, requireRole('EXAM_CREATOR', 'TENANT_ADMIN
       role: 'CANDIDATE'
     };
 
-    // Filter by tenant for EXAM_CREATOR, TENANT_ADMIN, and ACADEMIC_ADMIN
-    if ((req.user.role === 'EXAM_CREATOR' || req.user.role === 'TENANT_ADMIN' || req.user.role === 'ACADEMIC_ADMIN') && req.user.tenantId) {
+    // Filter by tenant for EXAM_CREATOR, TENANT_ADMIN, and ACADEMIC_ADMIN.
+    // Every branch below this point assumes filter.tenantId was set here —
+    // read via roles[] (hasAnyRole), not the bare primary role, so a
+    // multi-role user (e.g. granted EXAM_CREATOR while roles[] still lists
+    // CANDIDATE as primary) can never fall through with an unscoped
+    // {role:'CANDIDATE'} query that would return every candidate platform-wide.
+    if (hasAnyRole(req.user, ['EXAM_CREATOR', 'TENANT_ADMIN', 'ACADEMIC_ADMIN']) && req.user.tenantId) {
       filter.tenantId = req.user.tenantId;
     }
 
@@ -49,7 +66,7 @@ router.get('/candidates', requireAuth, requireRole('EXAM_CREATOR', 'TENANT_ADMIN
     // never enrolled anywhere yet (a legitimate "add new candidate" case that
     // isn't location data belonging to anyone else). TENANT_ADMIN stays
     // tenant-wide by role, as elsewhere.
-    if (req.user.role === 'EXAM_CREATOR' || req.user.role === 'ACADEMIC_ADMIN') {
+    if (hasAnyRole(req.user, ['EXAM_CREATOR', 'ACADEMIC_ADMIN']) && !hasAnyRole(req.user, ['TENANT_ADMIN'])) {
       const enrollmentFilter = await buildAcademicListFilter(req.user, 'enrollments');
       const scopedCandidateIds = await Enrollment.distinct('userId', { ...enrollmentFilter, status: 'ACTIVE' });
       const everEnrolledCandidateIds = await Enrollment.distinct('userId', { tenantId: req.user.tenantId });
@@ -137,6 +154,23 @@ router.get(
   }
 );
 
+router.get(
+  '/candidates/:candidateId/performance-summary',
+  requireAuth,
+  requireRole('EXAM_CREATOR', 'TENANT_ADMIN', 'ACADEMIC_ADMIN', 'TEACHER'),
+  async (req, res, next) => {
+    try {
+      const { getCandidateWeakAreas } = await import('../services/candidateAssessmentHistoryService.js');
+      const groupBy = ['category', 'bloomLevel', 'difficulty'].includes(req.query.groupBy) ? req.query.groupBy : 'category';
+      const summary = await getCandidateWeakAreas(req.user, req.params.candidateId, { groupBy });
+      return res.json(summary);
+    } catch (error) {
+      if (error.statusCode) return res.status(error.statusCode).json({ error: error.message });
+      return next(error);
+    }
+  }
+);
+
 // Block/Unblock candidate
 router.post(
   '/candidates/:candidateId/block',
@@ -156,17 +190,18 @@ router.post(
         return res.status(400).json({ errors: errors.array() });
       }
 
-      const user = await User.findById(req.params.studentId);
+      const user = await User.findById(req.params.candidateId);
       // Check for CANDIDATE role (students/candidates)
-      if (!user || user.role !== 'CANDIDATE') {
+      if (!user || !hasRole(user, 'CANDIDATE')) {
         return res.status(404).json({ error: 'Candidate not found' });
       }
 
-      // Verify tenant access for TENANT_ADMIN
-      const userTenantId = user.organizationId || user.instituteId;
-      const adminTenantId = req.user.organizationId || req.user.instituteId;
-      
-      if (userTenantId && adminTenantId && userTenantId.toString() !== adminTenantId.toString()) {
+      // Fail closed: a missing tenant on either side never grants access.
+      const userTenantId = user.tenantId;
+      const adminTenantId = req.user.tenantId;
+
+      if (!hasRole(req.user, 'SUPER_ADMIN')
+        && (!userTenantId || !adminTenantId || userTenantId.toString() !== adminTenantId.toString())) {
         return res.status(403).json({ error: 'Access denied - User does not belong to your tenant' });
       }
 
@@ -222,15 +257,16 @@ router.post(
     try {
       const user = await User.findById(req.params.candidateId);
       // Check for CANDIDATE role
-      if (!user || user.role !== 'CANDIDATE') {
+      if (!user || !hasRole(user, 'CANDIDATE')) {
         return res.status(404).json({ error: 'Candidate not found' });
       }
 
-      // Verify tenant access for EXAM_CREATOR
+      // Fail closed: a missing tenant on either side never grants access.
       const userTenantId = user.tenantId;
       const adminTenantId = req.user.tenantId;
-      
-      if (userTenantId && adminTenantId && userTenantId.toString() !== adminTenantId.toString()) {
+
+      if (!hasRole(req.user, 'SUPER_ADMIN')
+        && (!userTenantId || !adminTenantId || userTenantId.toString() !== adminTenantId.toString())) {
         return res.status(403).json({ error: 'Access denied - Candidate does not belong to your tenant' });
       }
 
@@ -258,7 +294,7 @@ router.get(
     try {
       const user = await User.findById(req.params.candidateId);
       // Check for CANDIDATE role
-      if (!user || user.role !== 'CANDIDATE') {
+      if (!user || !hasRole(user, 'CANDIDATE')) {
         return res.status(404).json({ error: 'Candidate not found' });
       }
 
